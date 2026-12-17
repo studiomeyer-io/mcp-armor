@@ -89,7 +89,7 @@ jobs:
       - name: list pulled SBOMs
         run: ls -la sbom/
       - name: install osv-scanner
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: stable
       - run: go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.5.1
@@ -103,7 +103,7 @@ jobs:
           osv-scanner --sbom=sbom/bom.json --format table
       - name: upload SARIF
         if: always()
-        uses: github/codeql-action/upload-sarif@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: osv-results.sarif
           category: osv-scanner
@@ -120,7 +120,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           # Run all four checks; `deny.toml` in the repo root configures
           # license allowlist + advisory severity thresholds + ban list.
