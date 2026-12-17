@@ -64,7 +64,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"]
 opentelemetry = { version = "0.32", default-features = false, features = ["trace"], optional = true }
 opentelemetry_sdk = { version = "0.32", default-features = false, features = ["trace", "experimental_trace_batch_span_processor_with_async_runtime", "rt-tokio"], optional = true }
 opentelemetry-otlp = { version = "0.32", default-features = false, features = ["trace", "grpc-tonic"], optional = true }
-ed25519-dalek = { version = "2.1", features = ["pem", "rand_core"] }
+ed25519-dalek = { version = "3.0", features = ["pem", "rand_core"] }
 regex = "1.10"
 aho-corasick = "1.1"
 clap = { version = "4.5", features = ["derive", "env"] }
@@ -108,9 +108,9 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 # Primary record checked 2026-11-01:
 # https://nvd.nist.gov/vuln/detail/CVE-2026-42559
 # This crate consumes the stdio control-plane transport, not Streamable HTTP.
-# The manifest floor is 2.1 and Cargo.lock currently resolves 2.2.0. Minimal
+# The manifest floor is 3.16. Minimal
 # server/transport-io features keep the optional control-plane surface small.
-rmcp = { version = "2.1", default-features = false, features = ["server", "transport-io"], optional = true }
+rmcp = { version = "3.16", default-features = false, features = ["server", "transport-io"], optional = true }
 # v0.6 — RFC 8785 JSON Canonicalization Scheme (JCS) for tools/list
 # fingerprinting. When the `jcs-canonical` feature is on the drift
 # pipeline canonicalises the per-tool JSON sub-tree per RFC 8785 (sorted

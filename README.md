@@ -148,7 +148,7 @@ The `mcp-armor mcp-control` server exposes **11 read-only tools** (6 from v0.1 +
 | `armor_get_drift_history` | **v0.5** — Inspect the tools-list schema-drift baselines (Layer 7). Read-only, optional `program` filter, no caller-supplied path |
 | `armor_scan_tools_list` | **v0.8** — Scan a captured tools/list (object or JSON string, 2 MiB cap) for tool-description / full-schema poisoning (Layer 8). Returns per-field findings. Never spawns the upstream |
 
-The control plane runs by default as a hand-rolled JSON-RPC stdio server (no extra crate deps). Operators who want the official Anthropic MCP Rust SDK on the wire can compile in the parallel rmcp control plane (Cargo.lock resolves 2.2.0) via `--features rmcp-control` (v0.7 finally wires this; v0.2 through v0.6 shipped it as a stub that advertised tools but refused calls). Both planes share one dispatcher : same 11 tools, same semantics, same `protocolVersion`.
+The control plane runs by default as a hand-rolled JSON-RPC stdio server (no extra crate deps). Operators who want the official Anthropic MCP Rust SDK on the wire can compile in the parallel rmcp control plane (Cargo.lock resolves 3.16.0) via `--features rmcp-control` (v0.7 finally wires this; v0.2 through v0.6 shipped it as a stub that advertised tools but refused calls). Both planes share one dispatcher : same 11 tools, same semantics, same `protocolVersion`.
 
 ## Scanner pipeline
 
@@ -330,7 +330,7 @@ SDK with the shutdown-hang class closed), the 11-tool control-plane,
 tools/list schema-drift detection (Layer 7), **tool-description /
 full-schema poisoning detection (Layer 8)**, loader-class env-key strip,
 and UTS-39 confusable defence are all stable for daily use as a stdio
-sidecar in front of trusted MCP servers. Current Cargo.lock resolves rmcp 2.2.0, opentelemetry/opentelemetry-otlp 0.32.0 and opentelemetry_sdk 0.32.1 and Tokio 1.54.1. Both control planes use protocolVersion `2025-11-25`. The Rekor-v2 tiles verifier and the Fulcio
+sidecar in front of trusted MCP servers. Current Cargo.lock resolves rmcp 3.16.0, opentelemetry/opentelemetry-otlp 0.32.0 and opentelemetry_sdk 0.32.1 and Tokio 1.54.1. Both control planes use protocolVersion `2025-11-25`. The Rekor-v2 tiles verifier and the Fulcio
 cert-chain / TUF SET checks remain backlog (see CHANGELOG).
 
 | Area | Status |
@@ -345,7 +345,7 @@ cert-chain / TUF SET checks remain backlog (see CHANGELOG).
 | **`verify_inclusion.shape_only_ok` rename + mandatory `warning` field** | **shipped in v0.4** |
 | Sigstore Rekor REST lookup-by-hash | shipped in v0.2 behind `--features sigstore-bridge` |
 | **OTLP gRPC export on `opentelemetry-otlp 0.32`** | **shipped in v0.4** (closes the v0.27 shutdown-hang class) |
-| **rmcp control plane (Cargo.lock: 2.2.0, protocolVersion `2025-11-25`)** | **shipped in v0.7** (fully-wired `ServerHandler` impl behind `--features rmcp-control`, both control planes share one dispatcher) |
+| **rmcp control plane (Cargo.lock: 3.16.0, protocolVersion `2025-11-25`)** | **shipped in v0.7** (fully-wired `ServerHandler` impl behind `--features rmcp-control`, both control planes share one dispatcher) |
 | Per-tool pattern allowlist | shipped in v0.2 |
 | SIGHUP policy reload (Unix) | shipped in v0.2 |
 | `armor_check_cve` advisory lookup | source now uses exact product/alias lookup and explicit affected/unknown/not-affected version status |
