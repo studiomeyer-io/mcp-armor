@@ -11,14 +11,12 @@ ships with a regression test".
 git clone https://github.com/studiomeyer-io/mcp-armor
 cd mcp-armor
 cargo fmt --check
-cargo clippy --all-targets --features audit-db -- -D warnings
-cargo test --features audit-db
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-features
 cargo bench --bench scanner -- --quick   # optional
 ```
 
-MSRV is **Rust 1.85** (bumped from 1.75 in v0.1.1 — transitive
-dependencies require `edition = "2024"`). CI tests both 1.85.0 and
-stable on Linux and macOS — your patch needs to compile on the floor.
+The minimum supported Rust version is **1.89**. CI checks both 1.89.0 and stable on Linux and macOS.
 
 ## What we accept
 
@@ -49,8 +47,8 @@ stable on Linux and macOS — your patch needs to compile on the floor.
    want either of us to waste a weekend on a refactor we cannot ship.
 2. One logical change per PR. Easier to review, easier to revert.
 3. CI must be green: `fmt --check`, `clippy -- -D warnings`,
-   `cargo test --features audit-db`, `cargo test --no-default-features`,
-   plus the `sigstore-bridge stub still rejects` step.
+   `cargo test --all-features`, `cargo test --no-default-features`,
+   and the individual feature checks for `otlp`, `sigstore-bridge` and `rmcp-control`.
 4. CHANGELOG entry under `[Unreleased]` describing the user-visible
    change in plain English.
 5. For security-impacting changes, see [SECURITY.md](SECURITY.md) —

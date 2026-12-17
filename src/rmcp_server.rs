@@ -1,4 +1,4 @@
-//! Optional rmcp 1.5 control-plane server (feature `rmcp-control`).
+//! Optional rmcp control-plane server (feature `rmcp-control`).
 //!
 //! Parallel surface to the hand-rolled [`crate::control::run_control_plane`].
 //! Both share the same [`Scanner`], [`PolicyHandle`], and [`ScanHistory`]
@@ -15,7 +15,7 @@
 //! audit-minimal (one source file, zero extra crate deps), and identical
 //! in semantics to the rmcp plane.
 //!
-//! The rmcp 1.5 plane is for operators who want the official Anthropic
+//! The rmcp plane is for operators who want the official Anthropic
 //! MCP Rust SDK on the wire, the upstream SDK's `RequestContext<RoleServer>`
 //! cancellation semantics, and first-class compatibility with new spec
 //! features (SEP-1319 task lifecycle, structured outputs, `_meta` namespace)
@@ -74,9 +74,9 @@ use std::sync::Arc;
 
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ContentBlock, Implementation, InitializeRequestParams,
-    InitializeResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities,
-    ServerInfo, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    InitializeRequestParams, InitializeResult, ListToolsResult, PaginatedRequestParams,
+    ProtocolVersion, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::stdio;
@@ -87,7 +87,7 @@ use rmcp::ServiceExt;
 ///
 /// `Clone` is cheap — every field is already `Arc`-wrapped or a small
 /// handle. The clone count rises with every concurrent `tools/call`
-/// (rmcp 1.5 hands the handler `&self` per request, so we never need
+/// (rmcp hands the handler `&self` per request, so we never need
 /// `Arc<Self>` for the handler itself — the inner state arcs do the
 /// sharing).
 #[derive(Clone)]
@@ -109,7 +109,7 @@ impl ArmorState {
 
 /// Dispatch a tool call by routing through the existing hand-rolled
 /// dispatcher. This is the SSOT for the 11-tool semantics — both control
-/// planes (hand-rolled + rmcp 1.5) call into this function so a fix in
+/// planes (hand-rolled + rmcp) call into this function so a fix in
 /// the dispatcher lands in both surfaces without further wiring.
 ///
 /// Returns the same `result.structuredContent` JSON value the JSON-RPC
@@ -187,7 +187,7 @@ fn build_tools() -> Vec<Tool> {
         .collect()
 }
 
-/// rmcp 1.5 `ServerHandler` impl for the mcp-armor control plane.
+/// rmcp `ServerHandler` impl for the mcp-armor control plane.
 ///
 /// `Clone` because rmcp's tower-style trait surface clones the handler
 /// per concurrent request. The inner [`ArmorState`] is already
@@ -205,8 +205,12 @@ impl ArmorRmcpHandler {
 }
 
 impl ServerHandler for ArmorRmcpHandler {
-    fn get_info(&self) -> ServerInfo {
-        // rmcp 1.5 `ServerInfo` (`= InitializeResult`) and `Implementation`
+    fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
+        std::borrow::Cow::Owned(vec![ProtocolVersion::V_2025_11_25])
+    }
+
+    fn get_info(&self) -> ServerConfig {
+        // rmcp `ServerConfig` (`= InitializeResult`) and `Implementation`
         // are `#[non_exhaustive]` — future-spec field additions (SEP-1319
         // task lifecycle, _meta namespace) must not be a SemVer break for
         // downstream consumers. Non-exhaustive structs cannot be
@@ -214,16 +218,16 @@ impl ServerHandler for ArmorRmcpHandler {
         // (E0639), so we go through:
         //   - `Implementation::new(name, version)` — the documented
         //     public constructor.
-        //   - `ServerInfo::default()` + field assignment for the
+        //   - `ServerConfig::default()` + field assignment for the
         //     `InitializeResult` alias which has no public ctor for
         //     the four fields we care about.
-        let mut info = ServerInfo::default();
-        info.protocol_version = ProtocolVersion::default();
+        let mut info = ServerConfig::default();
+        info.protocol_version = ProtocolVersion::V_2025_11_25;
         info.capabilities = ServerCapabilities::builder().enable_tools().build();
         info.server_info =
             Implementation::new("mcp-armor-control".to_string(), crate::VERSION.to_string());
         info.instructions = Some(
-            "mcp-armor read-only control plane (rmcp 1.5 variant). \
+            "mcp-armor read-only control plane (rmcp variant). \
              11 tools: armor_scan_payload, armor_verify_manifest, \
              armor_list_blocked, armor_get_policy, armor_check_cve, \
              armor_simulate_attack, armor_get_keystore, \
@@ -263,13 +267,7 @@ impl ServerHandler for ArmorRmcpHandler {
     ) -> impl std::future::Future<Output = Result<ListToolsResult, McpError>>
            + rmcp::service::MaybeSendFuture
            + '_ {
-        async move {
-            Ok(ListToolsResult {
-                meta: None,
-                next_cursor: None,
-                tools: build_tools(),
-            })
-        }
+        async move { Ok(ListToolsResult::with_all_items(build_tools())) }
     }
 
     #[allow(clippy::manual_async_fn)]
@@ -277,7 +275,7 @@ impl ServerHandler for ArmorRmcpHandler {
         &self,
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> impl std::future::Future<Output = Result<CallToolResult, McpError>>
+    ) -> impl std::future::Future<Output = Result<CallToolResponse, McpError>>
            + rmcp::service::MaybeSendFuture
            + '_ {
         let state = self.state.clone();
@@ -299,17 +297,18 @@ impl ServerHandler for ArmorRmcpHandler {
                     // payload.
                     let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
                     result.structured_content = Some(structured);
-                    Ok(result)
+                    Ok(result.into())
                 }
                 Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
                     "error: {e}"
-                ))])),
+                ))])
+                .into()),
             }
         }
     }
 }
 
-/// Spawn an rmcp 1.5 stdio server using the existing scanner / policy /
+/// Spawn an rmcp stdio server using the existing scanner / policy /
 /// history. Runs until stdin is closed by the upstream MCP client.
 ///
 /// v0.7 — fully wired. v0.2 / v0.5 / v0.6 shipped an [`ArmorRmcpHandler`]
@@ -431,24 +430,23 @@ mod tests {
         assert_eq!(info.server_info.version, crate::VERSION);
     }
 
-    /// v0.7 R1 Critic finding H1 + Analyst Concern-1 (R2 Critic Finding 3
-    /// hardening): the rmcp plane uses `ProtocolVersion::default()` (an
-    /// rmcp-controlled value) while the hand-rolled plane uses our own
-    /// `const MCP_PROTOCOL_VERSION` constant. If a future rmcp release
-    /// changes its default to a version newer or older than ours, the
-    /// two planes would advertise different `protocolVersion` strings
-    /// to clients — a subtle identity-drift bug that violates the
-    /// documented SSOT contract ("both planes are behaviourally
-    /// identical from the client's perspective"). R2 strengthened the
-    /// assertion: instead of a hard-coded `"2025-11-25"` literal we
-    /// now compare directly against `crate::control::MCP_PROTOCOL_VERSION`,
-    /// so the test fails BOTH when rmcp's default drifts away from
-    /// our constant AND when our constant drifts away from rmcp's
-    /// default — true cross-plane parity rather than a one-sided
-    /// string check. A failure here means EITHER bump
-    /// `MCP_PROTOCOL_VERSION` in `src/control/mod.rs` OR pin the
-    /// rmcp default via an explicit constant (e.g.
-    /// `ProtocolVersion::V_2025_11_25` if rmcp exposes one).
+    #[test]
+    fn sdk_negotiates_the_same_protocol_for_older_clients() {
+        let handler = ArmorRmcpHandler::new(make_state());
+        let request = InitializeRequestParams::new(
+            rmcp::model::ClientCapabilities::default(),
+            Implementation::new("probe", "1"),
+        )
+        .with_protocol_version(ProtocolVersion::V_2025_06_18);
+        let response = handler.negotiate_initialize(&request).expect("initialize");
+        assert_eq!(response.protocol_version, ProtocolVersion::V_2025_11_25);
+        assert_eq!(
+            handler.supported_protocol_versions().as_ref(),
+            &[ProtocolVersion::V_2025_11_25]
+        );
+    }
+
+    /// Keep the optional SDK transport on the same protocol as the built-in server.
     #[test]
     fn handler_protocol_version_matches_hand_rolled_plane() {
         let handler = ArmorRmcpHandler::new(make_state());
