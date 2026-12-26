@@ -143,8 +143,7 @@ pub fn list() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "tools_list_response": {"type": "object"},
-                        "rekor_url": {"type": "string", "description": "Override Rekor endpoint; defaults to https://rekor.sigstore.dev"}
+                        "tools_list_response": {"type": "object"}
                     },
                     "required": ["tools_list_response"]
                 },

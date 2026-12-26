@@ -72,12 +72,9 @@ fn r1_p0_1_zero_width_swap_does_not_evade_drift() {
 
     let fp1 = fingerprint("/bin/x", &v1).expect("fp1");
     let fp2 = fingerprint("/bin/x", &v2).expect("fp2");
-    // After canonicalisation both forms collapse to the same name,
-    // so fingerprints are identical.
-    assert_eq!(
-        fp1.aggregate_hash, fp2.aggregate_hash,
-        "zero-width tool-name variant must canonicalise to the same fingerprint as the bare form"
-    );
+    // Collision checks compare folded names. Pinning also tracks the wire name.
+    assert_eq!(fp1.tools[0].name, fp2.tools[0].name);
+    assert_ne!(fp1.aggregate_hash, fp2.aggregate_hash);
 }
 
 // ── Fix 2: TOCTOU merge-on-persist ─────────────────────────────────────

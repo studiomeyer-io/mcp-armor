@@ -40,6 +40,14 @@ struct Cli {
     #[arg(long, env = "MCP_ARMOR_DRIFT_HISTORY", global = true)]
     drift_history: Option<PathBuf>,
 
+    /// Ignore policy reload signals. This is the default for wrap.
+    #[arg(long, global = true)]
+    no_reload: bool,
+
+    /// Enable hot reload for a trusted child with an independently protected policy.
+    #[arg(long, conflicts_with = "no_reload")]
+    allow_reload: bool,
+
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -154,8 +162,7 @@ enum DriftCmd {
     /// Print the baseline detail for one program (per-tool hashes
     /// + tools count + first-seen + last-seen).
     Show {
-        /// Program identifier as stored — usually the argv[0] used at
-        /// `wrap` time, e.g. `npx` or `/usr/local/bin/foo-mcp`.
+        /// Exact catalogue identifier shown by `drift list`.
         program: String,
     },
     /// Delete the baseline for one program — the next tools/list
@@ -252,8 +259,12 @@ async fn run() -> Result<()> {
 
             let handle = mcp_armor::policy::into_handle(policy);
             // v0.2 — install SIGHUP reload (Unix). Windows is a no-op.
-            mcp_armor::policy::spawn_reload_task(handle.clone(), policy_path)
-                .context("spawn policy reload")?;
+            mcp_armor::policy::reload::configure_reload(
+                handle.clone(),
+                policy_path,
+                cli.allow_reload && !cli.no_reload,
+            )
+            .context("spawn policy reload")?;
             let history = Arc::new(ScanHistory::new(10_000));
             let drift_path = cli.drift_history.clone();
             mcp_armor::proxy::run_proxy(&program, &args, scanner, handle, history, drift_path)
@@ -380,12 +391,27 @@ async fn run() -> Result<()> {
             let (policy, policy_path) =
                 mcp_armor::policy::load_policy(cli.policy.as_deref()).context("load policy")?;
             let handle = mcp_armor::policy::into_handle(policy);
-            mcp_armor::policy::spawn_reload_task(handle.clone(), policy_path)
-                .context("spawn policy reload")?;
+            mcp_armor::policy::reload::configure_reload(
+                handle.clone(),
+                policy_path.clone(),
+                !cli.no_reload,
+            )
+            .context("spawn policy reload")?;
             let history = Arc::new(ScanHistory::new(10_000));
-            mcp_armor::control::run_control_plane(scanner, handle, history)
-                .await
-                .context("control-plane run")?;
+            mcp_armor::control::run_control_plane_with_paths(
+                scanner,
+                handle,
+                history,
+                mcp_armor::control::ControlPaths {
+                    policy: policy_path,
+                    keystore: cli
+                        .keystore
+                        .unwrap_or_else(mcp_armor::manifest::tofu::default_path),
+                    history: cli.drift_history.unwrap_or_else(drift_default_path),
+                },
+            )
+            .await
+            .context("control-plane run")?;
             Ok(())
         }
         Cmd::Keystore { action } => {
@@ -511,12 +537,7 @@ async fn run() -> Result<()> {
                     Ok(())
                 }
                 DriftCmd::Clear { program } => {
-                    let mut h = DriftHistory::load(&path).context("load drift history")?;
-                    let removed = h.forget(&program);
-                    if removed {
-                        h.persist_locked_merge(&path)
-                            .context("persist drift history")?;
-                    }
+                    let removed = DriftHistory::update_locked(&path, |h| h.forget(&program))?;
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
@@ -546,7 +567,6 @@ async fn run() -> Result<()> {
                     if older_than_days < 0 {
                         anyhow::bail!("--older-than-days must be non-negative");
                     }
-                    let mut h = DriftHistory::load(&path).context("load drift history")?;
                     let cutoff_secs = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs() as i64)
@@ -554,17 +574,15 @@ async fn run() -> Result<()> {
                         - (older_than_days * 86_400);
                     let cutoff_iso =
                         mcp_armor::manifest::drift::format_rfc3339_utc_pub(cutoff_secs);
-                    let removed = h.prune_before(&cutoff_iso);
-                    if removed > 0 {
-                        h.persist_locked_merge(&path)
-                            .context("persist drift history")?;
-                    }
+                    let (removed, remaining) = DriftHistory::update_locked(&path, |h| {
+                        (h.prune_before(&cutoff_iso), h.len())
+                    })?;
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
                             "removed": removed,
                             "cutoff_iso": cutoff_iso,
-                            "remaining": h.len(),
+                            "remaining": remaining,
                             "history_path": path.display().to_string(),
                         }))?
                     );

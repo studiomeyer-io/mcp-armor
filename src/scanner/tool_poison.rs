@@ -306,13 +306,17 @@ fn snippet_of(text: &str) -> String {
 /// Shared node-visit budget. Charged for every tool, every top-level
 /// field, and every nested object/array child so an adversarial response
 /// (wide array, wide object, deep nesting) is bounded by one ceiling.
-struct Budget(u32);
+struct Budget {
+    remaining: u32,
+    incomplete: bool,
+}
 impl Budget {
     fn take(&mut self) -> bool {
-        if self.0 == 0 {
+        if self.remaining == 0 {
+            self.incomplete = true;
             return false;
         }
-        self.0 -= 1;
+        self.remaining -= 1;
         true
     }
 }
@@ -359,6 +363,7 @@ impl Walker<'_> {
     /// [`MAX_SCHEMA_DEPTH`] and the shared [`Budget`].
     fn walk(&mut self, node: &Value, path: &str, depth: usize) {
         if depth > MAX_SCHEMA_DEPTH {
+            self.budget.incomplete = true;
             return;
         }
         match node {
@@ -430,7 +435,10 @@ pub fn scan_tools_list(
     else {
         return out;
     };
-    let mut budget = Budget(MAX_TOTAL_NODES);
+    let mut budget = Budget {
+        remaining: MAX_TOTAL_NODES,
+        incomplete: false,
+    };
     for tool in tools {
         if !budget.take() {
             break;
@@ -468,6 +476,15 @@ pub fn scan_tools_list(
                 });
             }
         }
+    }
+    if budget.incomplete {
+        out.push(ToolPoisonFinding {
+            tool: "<catalog>".into(),
+            field: "tools".into(),
+            pattern_id: "poison_scan_incomplete".into(),
+            severity: PoisonSeverity::High,
+            snippet: "Catalogue exceeds inspection limits".into(),
+        });
     }
     out
 }
@@ -820,7 +837,11 @@ mod tests {
             node = json!({"type": "object", "properties": {"n": node}});
         }
         let env = tools_list(json!([{"name":"deep","description":"ok","inputSchema": node}]));
-        let _ = scan_tools_list(&env, true, true);
+        let incomplete = scan_tools_list(&env, true, true);
+        assert!(block_eligible(&incomplete));
+        assert!(incomplete
+            .iter()
+            .any(|f| f.pattern_id == "poison_scan_incomplete"));
     }
 
     #[test]
@@ -829,7 +850,11 @@ mod tests {
         let env = tools_list(
             json!([{"name":"wide","description":"ok","inputSchema":{"type":"object","properties":{"e":{"enum": big}}}}]),
         );
-        let _ = scan_tools_list(&env, true, true);
+        let incomplete = scan_tools_list(&env, true, true);
+        assert!(block_eligible(&incomplete));
+        assert!(incomplete
+            .iter()
+            .any(|f| f.pattern_id == "poison_scan_incomplete"));
     }
 
     #[test]

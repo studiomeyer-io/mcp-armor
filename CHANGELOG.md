@@ -4,8 +4,12 @@ All notable changes to mcp-armor are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.9.0] - 2026-12-26
 
+- Validate transport frames and report incomplete catalogue inspections.
+- Track complete definitions per server and page. Review existing pins with the migration notes in the README.
+- Align comparison text, control-plane configuration, history maintenance and policy reload behavior. The proxy now keeps its startup policy by default.
+- Build default-feature release binaries from the committed lockfile.
 - Update the Rust dependencies and keep the optional SDK handler on protocol 2025-11-25 when clients request older revisions.
 
 ## [0.8.2] - 2026-11-01

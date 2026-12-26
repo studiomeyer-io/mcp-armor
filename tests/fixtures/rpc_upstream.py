@@ -18,6 +18,10 @@ for line in sys.stdin:
         continue
     request_id = request['id']
     name = request.get('params', {}).get('name', '')
+    if name == 'frame_samples':
+        for sample in [r'{"sample":"\ud800"}', r'{"sample":"\udc00"}', '[]',
+                       '{"sample":' + '[' * 129 + '0' + ']' * 129 + '}']:
+            print(sample, flush=True)
     if name == 'oversized':
         sys.stdout.write('x' * (1024 * 1024))
         sys.stdout.flush()

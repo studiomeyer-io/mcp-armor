@@ -95,6 +95,7 @@ pub struct ArmorState {
     pub scanner: Arc<Scanner>,
     pub policy: PolicyHandle,
     pub history: Arc<ScanHistory>,
+    pub paths: crate::control::ControlPaths,
 }
 
 impl ArmorState {
@@ -103,6 +104,7 @@ impl ArmorState {
             scanner,
             policy,
             history,
+            paths: crate::control::ControlPaths::default(),
         }
     }
 }
@@ -129,7 +131,13 @@ pub fn dispatch_via_handle_request(
         "params": { "name": tool_name, "arguments": arguments }
     });
     let snap = snapshot(&state.policy);
-    let resp = crate::control::handle_request(&req, &state.scanner, &snap, &state.history);
+    let resp = crate::control::handle_request_with_paths(
+        &req,
+        &state.scanner,
+        &snap,
+        &state.history,
+        &state.paths,
+    );
     if resp["result"]["isError"].as_bool().unwrap_or(false) {
         let msg = resp["result"]["content"][0]["text"]
             .as_str()
@@ -385,6 +393,30 @@ mod tests {
     /// args) should return a JSON object with at least `fail_mode`.
     /// If this regresses both control planes break simultaneously,
     /// so a fast unit check here is worth its weight.
+    #[test]
+    fn operator_paths_reach_rmcp() {
+        let mut state = make_state();
+        let dir = tempfile::tempdir().expect("directory");
+        state.paths = crate::control::ControlPaths {
+            policy: dir.path().join("a"),
+            keystore: dir.path().join("b"),
+            history: dir.path().join("c"),
+        };
+        for (name, key, path) in [
+            ("armor_get_policy", "policy_path", &state.paths.policy),
+            ("armor_get_keystore", "keystore_path", &state.paths.keystore),
+            (
+                "armor_get_drift_history",
+                "history_path",
+                &state.paths.history,
+            ),
+        ] {
+            let value =
+                dispatch_via_handle_request(&state, name, serde_json::json!({})).expect("dispatch");
+            assert_eq!(value[key], path.display().to_string());
+        }
+    }
+
     #[test]
     fn dispatch_via_handle_request_returns_policy() {
         let state = make_state();
