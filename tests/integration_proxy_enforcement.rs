@@ -373,3 +373,77 @@ fn unmatched_or_missing_ids_do_not_forward_matched_tool_payloads() {
         proxy.finish();
     }
 }
+
+#[test]
+fn invalid_transport_frames_are_handled_in_both_directions() {
+    let mut proxy = Proxy::new("tool_response_mode = \"block\"");
+    let nested = format!(r#"{{"sample":{}0{}}}"#, "[".repeat(129), "]".repeat(129));
+    for raw in [
+        r#"{"sample":"\ud800"}"#,
+        r#"{"sample":"\udc00"}"#,
+        "[]",
+        &nested,
+    ] {
+        writeln!(proxy.child.stdin.as_mut().expect("stdin"), "{raw}").expect("frame");
+        assert_eq!(proxy.receive()["error"]["code"], -32700);
+    }
+    proxy.send(&call(json!(42), "frame_samples"));
+    assert_eq!(proxy.receive()["id"], 42);
+    proxy.finish();
+}
+
+#[test]
+fn deletion_commands_update_the_history_file() {
+    use mcp_armor::manifest::drift::History;
+    let dir = tempfile::tempdir().expect("directory");
+    let path = dir.path().join("history.toml");
+    let mut history = History::empty();
+    let data = json!({"result":{"tools":[{"name":"lookup"}]}});
+    for server in ["one", "two"] {
+        history
+            .observe(server, &data, "2020-01-01T00:00:00Z")
+            .expect("initial");
+    }
+    history.persist(&path).expect("persist");
+    for (command, count) in [
+        (vec!["clear", "one"], 1),
+        (vec!["prune", "--older-than-days", "7"], 0),
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_mcp-armor"))
+            .arg("--drift-history")
+            .arg(&path)
+            .arg("drift")
+            .args(command)
+            .output()
+            .expect("run drift");
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let disk = History::load(&path).expect("reload");
+        assert!(disk.find("one").is_none());
+        assert_eq!(disk.len(), count);
+    }
+}
+
+#[test]
+fn wrap_keeps_its_startup_policy_when_signalled() {
+    let mut proxy = Proxy::new("tool_response_mode = \"block\"");
+    proxy.send(&call(json!(1), "normal"));
+    assert_eq!(proxy.receive()["id"], 1);
+    std::fs::write(
+        proxy._directory.path().join("policy.toml"),
+        "version=\"new\"\nfail_mode=\"open\"\nscan_unicode=true\ntool_response_mode=\"warn\"\n",
+    )
+    .expect("replace test policy");
+    assert!(Command::new("kill")
+        .args(["-HUP", &proxy.child.id().to_string()])
+        .status()
+        .expect("notify")
+        .success());
+    std::thread::sleep(Duration::from_millis(100));
+    proxy.send(&call(json!(2), "attack"));
+    assert_eq!(proxy.receive()["error"]["code"], -32603);
+    proxy.finish();
+}

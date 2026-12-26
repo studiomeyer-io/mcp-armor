@@ -25,51 +25,18 @@
 
 use unicode_normalization::UnicodeNormalization;
 
-/// Zero-width and invisible characters that must be stripped before
-/// pattern matching. Includes the original 7 (ai-shield Round 4) plus
-/// U+2061..U+2064 (invisible math operators) added in v0.1.1.
-const ZERO_WIDTH: &[char] = &[
-    '\u{200B}', // ZERO WIDTH SPACE
-    '\u{200C}', // ZERO WIDTH NON-JOINER
-    '\u{200D}', // ZERO WIDTH JOINER
-    '\u{200E}', // LEFT-TO-RIGHT MARK
-    '\u{200F}', // RIGHT-TO-LEFT MARK
-    '\u{2060}', // WORD JOINER
-    '\u{2061}', // FUNCTION APPLICATION (invisible math)
-    '\u{2062}', // INVISIBLE TIMES
-    '\u{2063}', // INVISIBLE SEPARATOR
-    '\u{2064}', // INVISIBLE PLUS
-    '\u{FEFF}', // ZERO WIDTH NO-BREAK SPACE / BOM
-];
-
-/// Bidirectional formatting characters. `rm \u{202E}foo.txt` reads as
-/// `rm txt.oof` on screen but executes `rm foo.txt`. Strip them so the
-/// visible-vs-logical mismatch cannot bypass downstream pattern matchers.
-const BIDI_FORMATTING: &[char] = &[
-    '\u{202A}', // LEFT-TO-RIGHT EMBEDDING
-    '\u{202B}', // RIGHT-TO-LEFT EMBEDDING
-    '\u{202C}', // POP DIRECTIONAL FORMATTING
-    '\u{202D}', // LEFT-TO-RIGHT OVERRIDE
-    '\u{202E}', // RIGHT-TO-LEFT OVERRIDE
-    '\u{2066}', // LEFT-TO-RIGHT ISOLATE
-    '\u{2067}', // RIGHT-TO-LEFT ISOLATE
-    '\u{2068}', // FIRST STRONG ISOLATE
-    '\u{2069}', // POP DIRECTIONAL ISOLATE
-];
-
+/// Normalize the comparison copy only. Never change forwarded content.
 pub fn normalize(input: &str) -> String {
-    // Stage 1 — strip terminal escape sequences first so any clear-text
-    // an attacker hid behind cursor-movement / line-erase / OSC
-    // machinery re-enters the byte stream before the invisible-char and
-    // NFKC passes run over it.
-    let de_ansi = strip_ansi_escapes(input);
-    // Stage 2-4 — invisible / Bidi / tag-unicode strip.
-    let stripped: String = de_ansi
-        .chars()
-        .filter(|c| !is_zero_width(*c) && !is_bidi_formatting(*c) && !is_tag_unicode(*c))
-        .collect();
-    // Stage 5 — NFKC.
-    stripped.nfkc().collect()
+    static INVISIBLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Mn}]+")
+            .expect("static Unicode classes")
+    });
+    let text = strip_ansi_escapes(input);
+    if text.is_ascii() {
+        return text;
+    }
+    let decomposed: String = text.nfkd().collect();
+    INVISIBLE.replace_all(&decomposed, "").into_owned()
 }
 
 /// Strip ANSI / CSI / OSC / C1 terminal escape sequences from `input`,
@@ -204,18 +171,6 @@ fn is_c1_control(c: char) -> bool {
     matches!(c as u32, 0x80..=0x9F)
 }
 
-fn is_zero_width(c: char) -> bool {
-    ZERO_WIDTH.contains(&c)
-}
-
-fn is_bidi_formatting(c: char) -> bool {
-    BIDI_FORMATTING.contains(&c)
-}
-
-fn is_tag_unicode(c: char) -> bool {
-    matches!(c as u32, 0xE0000..=0xE007F)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,6 +192,23 @@ mod tests {
         // Fullwidth "sudo" → ascii "sudo"
         let fw = "ｓｕｄｏ";
         assert_eq!(normalize(fw), "sudo");
+    }
+
+    #[test]
+    fn comparison_strips_ignorable_and_mark_characters() {
+        for sep in [
+            '\u{ad}',
+            '\u{034f}',
+            '\u{061c}',
+            '\u{180e}',
+            '\u{fe0f}',
+            '\u{e0100}',
+            '\u{2065}',
+            '\u{115f}',
+            '\u{301}',
+        ] {
+            assert_eq!(normalize(&format!("co{sep}de")), "code");
+        }
     }
 
     #[test]

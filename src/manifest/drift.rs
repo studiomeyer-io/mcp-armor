@@ -227,13 +227,7 @@ impl HashBackend {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FingerprintOpts {
     pub backend: HashBackend,
-    /// v0.6 — when `true` and the `jcs-canonical` feature is built in,
-    /// the per-tool JSON sub-tree is canonicalised per RFC 8785 (JCS)
-    /// before hashing. Without `jcs-canonical` this flag is a no-op
-    /// (the operator's policy.toml stays valid, but the canonicaliser
-    /// silently falls back to the v0.5 sort-by-name heuristic and the
-    /// proxy emits a one-shot `tracing::warn`). The trade-off is
-    /// documented in CHANGELOG v0.6.
+    /// Select RFC 8785 when available. Every build covers the whole tool.
     pub jcs_canonicalize: bool,
 }
 
@@ -501,6 +495,20 @@ impl History {
         let result = self.persist(path);
         let _ = fs2::FileExt::unlock(&lock_file);
         result
+    }
+
+    /// Apply a removal to a fresh snapshot while holding the same writer
+    /// lock as additions. Removed records must never be merged back in.
+    pub fn update_locked<T>(
+        path: &Path,
+        update: impl FnOnce(&mut Self) -> T,
+    ) -> Result<T, ArmorError> {
+        let lock = open_lock_file(path)?;
+        fs2::FileExt::lock_exclusive(&lock)?;
+        let mut current = Self::load(path)?;
+        let result = update(&mut current);
+        current.persist(path)?;
+        Ok(result)
     }
 
     /// Look up the baseline for a program (mutable). Returns `None`
@@ -936,22 +944,9 @@ fn tool_fingerprint(t: &Value, opts: FingerprintOpts) -> Result<ToolFingerprint,
     // collide with legitimate ones but yield different raw bytes.
     let name = canonicalize_identifier(raw_name);
 
-    // Description may be missing — empty string is a valid baseline.
-    // v0.6 — if `opts.jcs_canonicalize` is on and the `jcs-canonical`
-    // feature is built in, the *whole* per-tool JSON sub-tree is
-    // canonicalised per RFC 8785 and that canonical byte-string is
-    // hashed as the description payload. This is a stricter rule than
-    // hashing the description text alone — it catches schema
-    // mutations that don't touch the description but do mutate the
-    // inputSchema in ways the param_names / required_set_hash steps
-    // would miss (e.g. swapping a string property's `type` to
-    // `number`).
-    let description = t.get("description").and_then(Value::as_str).unwrap_or("");
-    let description_payload: Vec<u8> = if opts.jcs_canonicalize {
-        jcs_canonicalize_or_fallback(t).unwrap_or_else(|| description.as_bytes().to_vec())
-    } else {
-        description.as_bytes().to_vec()
-    };
+    // Retain the persisted field name for compatibility. Its contents now
+    // cover the complete tool, including annotations and nested schemas.
+    let description_payload = canonical_tool(t, opts)?;
     let description_hash = format!(
         "{}:{}",
         opts.backend.prefix(),
@@ -996,39 +991,13 @@ fn tool_fingerprint(t: &Value, opts: FingerprintOpts) -> Result<ToolFingerprint,
     })
 }
 
-/// v0.6 — JCS RFC 8785 canonicalisation hook. Returns the JCS-canonical
-/// byte string when the `jcs-canonical` feature is built in;
-/// `None` otherwise (caller falls back to the v0.5 description-only
-/// hash, plus a one-shot tracing::warn to surface the gap).
-#[cfg(feature = "jcs-canonical")]
-fn jcs_canonicalize_or_fallback(value: &Value) -> Option<Vec<u8>> {
-    match serde_json_canonicalizer::to_vec(value) {
-        Ok(b) => Some(b),
-        Err(e) => {
-            tracing::warn!(
-                error = %e,
-                "jcs canonicalisation failed for a tool entry — falling back to description-only hash for this tool"
-            );
-            None
-        }
+fn canonical_tool(tool: &Value, opts: FingerprintOpts) -> Result<Vec<u8>, ArmorError> {
+    #[cfg(feature = "jcs-canonical")]
+    if opts.jcs_canonicalize {
+        return Ok(serde_json_canonicalizer::to_vec(tool)?);
     }
-}
-
-/// v0.6 — fallback when the `jcs-canonical` feature is OFF. We always
-/// return `None` so the caller takes the description-only path that
-/// matches v0.5 semantics. A `tracing::warn` is emitted once per
-/// fingerprint invocation (not once per tool — that would be noisy)
-/// via `fingerprint_with_opts`.
-#[cfg(not(feature = "jcs-canonical"))]
-fn jcs_canonicalize_or_fallback(_value: &Value) -> Option<Vec<u8>> {
-    use std::sync::Once;
-    static WARNED: Once = Once::new();
-    WARNED.call_once(|| {
-        tracing::warn!(
-            "policy.tools_list_jcs_canonicalize is true but mcp-armor was built without the `jcs-canonical` feature — falling back to v0.5 description-only hash. Rebuild with `cargo install mcp-armor --features jcs-canonical` to enable RFC 8785 canonicalisation."
-        );
-    });
-    None
+    let _ = opts;
+    super::canonical::canonicalize_json(tool)
 }
 
 /// v0.5 R1 Research-P0 — canonicalise an MCP identifier (tool name or
@@ -1344,6 +1313,35 @@ mod tests {
         let fp1 = fingerprint("/bin/some-server", &v1).expect("fp1");
         let fp2 = fingerprint("/bin/some-server", &v2).expect("fp2");
         assert_eq!(fp1.aggregate_hash, fp2.aggregate_hash);
+    }
+
+    #[test]
+    fn fingerprint_covers_nested_fields_and_annotations() {
+        let base = json!({"result":{"tools":[{"name":"lookup","inputSchema":{"properties":{"q":{"type":"string","description":"value"}}}}]}});
+        let before = fingerprint("catalog", &base).expect("baseline");
+        for (pointer, value) in [
+            (
+                "/result/tools/0/inputSchema/properties/q/description",
+                json!("other"),
+            ),
+            (
+                "/result/tools/0/inputSchema/properties/q/type",
+                json!("number"),
+            ),
+            (
+                "/result/tools/0",
+                json!({"name":"lookup","inputSchema":{"properties":{"q":{"type":"string","description":"value"}}},"annotations":{"readOnlyHint":true}}),
+            ),
+        ] {
+            let mut changed = base.clone();
+            *changed.pointer_mut(pointer).expect("fixture") = value;
+            assert_ne!(
+                before.aggregate_hash,
+                fingerprint("catalog", &changed)
+                    .expect("next")
+                    .aggregate_hash
+            );
+        }
     }
 
     #[test]
@@ -1822,9 +1820,9 @@ mod tests {
         };
         let legacy_a = fingerprint_with_opts("/bin/x", &v_a, opts_off).expect("fp a v05");
         let legacy_b = fingerprint_with_opts("/bin/x", &v_b, opts_off).expect("fp b v05");
-        assert_eq!(
+        assert_ne!(
             legacy_a.tools[0].description_hash, legacy_b.tools[0].description_hash,
-            "v0.5 description-only path is blind to inputSchema extras"
+            "default canonicalization includes inputSchema extras"
         );
     }
 

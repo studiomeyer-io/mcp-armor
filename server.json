@@ -7,11 +7,11 @@
     "url": "https://github.com/studiomeyer-io/mcp-armor",
     "source": "github"
   },
-  "version": "0.8.2",
+  "version": "0.9.0",
   "packages": [
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/studiomeyer-io/mcp-armor:0.8.2",
+      "identifier": "ghcr.io/studiomeyer-io/mcp-armor:0.9.0",
       "transport": {
         "type": "stdio"
       }

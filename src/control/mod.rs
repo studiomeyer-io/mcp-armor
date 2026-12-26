@@ -29,7 +29,26 @@ use crate::policy::{snapshot, Policy, PolicyHandle};
 use crate::scanner::Scanner;
 use history::ScanHistory;
 use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Resolved by the operator at startup, outside model-controlled arguments.
+#[derive(Clone, Debug)]
+pub struct ControlPaths {
+    pub policy: PathBuf,
+    pub keystore: PathBuf,
+    pub history: PathBuf,
+}
+impl Default for ControlPaths {
+    fn default() -> Self {
+        Self {
+            policy: crate::policy::default_path(),
+            keystore: keystore_default_path(),
+            history: drift_default_path(),
+        }
+    }
+}
+
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 /// MCP spec version reported to clients on `initialize`. v0.7 bumps
@@ -57,6 +76,15 @@ pub async fn run_control_plane(
     policy: PolicyHandle,
     history: Arc<ScanHistory>,
 ) -> Result<(), ArmorError> {
+    run_control_plane_with_paths(scanner, policy, history, ControlPaths::default()).await
+}
+
+pub async fn run_control_plane_with_paths(
+    scanner: Arc<Scanner>,
+    policy: PolicyHandle,
+    history: Arc<ScanHistory>,
+    paths: ControlPaths,
+) -> Result<(), ArmorError> {
     let stdin = tokio::io::stdin();
     let mut reader = BufReader::new(stdin).lines();
     let mut stdout = tokio::io::stdout();
@@ -75,7 +103,7 @@ pub async fn run_control_plane(
             }
         };
         let snap = snapshot(&policy);
-        let resp = handle_request(&req, &scanner, &snap, &history);
+        let resp = handle_request_with_paths(&req, &scanner, &snap, &history, &paths);
         if !resp.is_null() {
             write_line(&mut stdout, &resp).await?;
         }
@@ -115,6 +143,16 @@ pub fn handle_request(
     policy: &Policy,
     history: &ScanHistory,
 ) -> Value {
+    handle_request_with_paths(req, scanner, policy, history, &ControlPaths::default())
+}
+
+pub fn handle_request_with_paths(
+    req: &Value,
+    scanner: &Scanner,
+    policy: &Policy,
+    history: &ScanHistory,
+    paths: &ControlPaths,
+) -> Value {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let is_notification = req.get("id").is_none();
     let method = match req.get("method").and_then(Value::as_str) {
@@ -134,7 +172,7 @@ pub fn handle_request(
                 .unwrap_or("")
                 .to_string();
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            match dispatch_tool(&name, &args, scanner, policy, history) {
+            match dispatch_tool(&name, &args, scanner, policy, history, paths) {
                 Ok(value) => ok_response(
                     id,
                     json!({
@@ -183,19 +221,20 @@ fn dispatch_tool(
     scanner: &Scanner,
     policy: &Policy,
     history: &ScanHistory,
+    paths: &ControlPaths,
 ) -> Result<Value, ArmorError> {
     match name {
         "armor_scan_payload" => tool_scan_payload(args, scanner, policy, history),
         "armor_verify_manifest" => tool_verify_manifest(args),
         "armor_list_blocked" => Ok(tool_list_blocked(args, history)),
-        "armor_get_policy" => Ok(tool_get_policy(policy)),
+        "armor_get_policy" => Ok(tool_get_policy(policy, &paths.policy)),
         "armor_check_cve" => tool_check_cve(args),
         "armor_simulate_attack" => tool_simulate_attack(args, scanner),
         // v0.2 — three new read-only inspection tools.
-        "armor_get_keystore" => tool_get_keystore(args),
+        "armor_get_keystore" => tool_get_keystore(&paths.keystore),
         "armor_verify_bundle" => tool_verify_bundle(args),
         "armor_rekor_lookup" => tool_rekor_lookup(args),
-        "armor_get_drift_history" => tool_get_drift_history(args),
+        "armor_get_drift_history" => tool_get_drift_history(args, &paths.history),
         "armor_scan_tools_list" => tool_scan_tools_list(args, policy),
         _ => Err(ArmorError::UnknownTool(name.to_string())),
     }
@@ -329,7 +368,7 @@ fn tool_list_blocked(args: &Value, history: &ScanHistory) -> Value {
     })
 }
 
-fn tool_get_policy(policy: &Policy) -> Value {
+fn tool_get_policy(policy: &Policy, path: &Path) -> Value {
     // v0.4 (Round-3 review MEDIUM fix): `{:?}` emits the PathBuf with
     // Debug-quoting, e.g. `"/home/user/.config/...toml"`. Other tools
     // (`tool_get_keystore`) consistently use `.display()` which renders
@@ -350,7 +389,7 @@ fn tool_get_policy(policy: &Policy) -> Value {
     // - tools_list_jcs_canonicalize (RFC 8785)
     // - inject_fingerprint_meta (SEP-2659)
     json!({
-        "policy_path": crate::policy::loader::default_path().display().to_string(),
+        "policy_path": path.display().to_string(),
         "rules": {
             "allow_patterns": policy.allow_patterns,
             "allow_servers": policy.allow_servers,
@@ -445,16 +484,8 @@ fn tool_simulate_attack(args: &Value, scanner: &Scanner) -> Result<Value, ArmorE
 
 // ──── v0.2 new tools ────────────────────────────────────────────────────────
 
-fn tool_get_keystore(_args: &Value) -> Result<Value, ArmorError> {
-    // v0.2 SECURITY FIX (Round 1 H1): never accept a caller-supplied
-    // keystore_path. The control plane is documented as read-only inspection;
-    // honouring an arbitrary path turns this into a generic file-read oracle
-    // (any TOML-parseable file on the host filesystem). Operators who want a
-    // different keystore configure it at startup via the `--keystore` CLI
-    // flag / `MCP_ARMOR_KEYSTORE` env var, which is read once by main.rs and
-    // is not reachable from MCP clients.
-    let path = keystore_default_path();
-    let ks = Keystore::load(&path)?;
+fn tool_get_keystore(path: &Path) -> Result<Value, ArmorError> {
+    let ks = Keystore::load(path)?;
     let entries: Vec<Value> = ks
         .entries
         .iter()
@@ -501,14 +532,8 @@ fn tool_verify_bundle(args: &Value) -> Result<Value, ArmorError> {
 
 // ──── v0.5 Layer 7 — drift history inspection ────────────────────────────
 
-fn tool_get_drift_history(args: &Value) -> Result<Value, ArmorError> {
-    // Match the keystore tool's stance: never honour a caller-supplied
-    // path. The control plane is documented as read-only inspection;
-    // honouring an arbitrary path would turn this into a generic
-    // TOML-file oracle. Operators configure a non-default path at
-    // startup via `--drift-history` / `MCP_ARMOR_DRIFT_HISTORY`.
-    let path = drift_default_path();
-    let history = DriftHistory::load(&path)?;
+fn tool_get_drift_history(args: &Value, path: &Path) -> Result<Value, ArmorError> {
+    let history = DriftHistory::load(path)?;
     let program_filter = args.get("program").and_then(Value::as_str);
 
     if let Some(program) = program_filter {
@@ -558,8 +583,12 @@ fn tool_rekor_lookup(args: &Value) -> Result<Value, ArmorError> {
     let manifest = args
         .get("tools_list_response")
         .ok_or_else(|| ArmorError::InvalidPattern("missing tools_list_response".into()))?;
-    let rekor_url = args.get("rekor_url").and_then(Value::as_str);
-    let lookup: RekorLookup = crate::manifest::sigstore::lookup_rekor_by_hash(manifest, rekor_url)?;
+    if args.get("rekor_url").is_some() {
+        return Err(ArmorError::InvalidPattern(
+            "Rekor endpoint is operator-only".into(),
+        ));
+    }
+    let lookup: RekorLookup = crate::manifest::sigstore::lookup_rekor_by_hash(manifest, None)?;
     Ok(serde_json::to_value(lookup)?)
 }
 
@@ -668,6 +697,37 @@ mod tests {
     /// v0.5 Layer 7 — `armor_get_drift_history` is read-only and returns
     /// the canonical default path regardless of caller-supplied args
     /// (mirrors `armor_get_keystore` H1 fix from v0.2 review).
+    #[test]
+    fn operator_paths_reach_the_dispatcher() {
+        let (scanner, policy, history) = make_ctx();
+        let dir = tempfile::tempdir().expect("directory");
+        let paths = ControlPaths {
+            policy: dir.path().join("custom.policy"),
+            keystore: dir.path().join("custom.keys"),
+            history: dir.path().join("custom.history"),
+        };
+        for (name, key, path) in [
+            ("armor_get_policy", "policy_path", &paths.policy),
+            ("armor_get_keystore", "keystore_path", &paths.keystore),
+            ("armor_get_drift_history", "history_path", &paths.history),
+        ] {
+            let req = json!({"method":"tools/call","id":1,"params":{"name":name,"arguments":{"path":"ignored"}}});
+            let response = handle_request_with_paths(&req, &scanner, &policy, &history, &paths);
+            assert_eq!(
+                response["result"]["structuredContent"][key],
+                path.display().to_string()
+            );
+        }
+    }
+
+    #[cfg(feature = "sigstore-bridge")]
+    #[test]
+    fn rekor_endpoint_cannot_be_set_by_tool_arguments() {
+        assert!(
+            tool_rekor_lookup(&json!({"tools_list_response":{},"rekor_url":"unused"})).is_err()
+        );
+    }
+
     #[test]
     fn armor_get_drift_history_returns_default_path_summary() {
         let (s, p, h) = make_ctx();

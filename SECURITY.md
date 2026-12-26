@@ -2,13 +2,7 @@
 
 ## Supported Versions
 
-| Version | Supported          |
-|---------|--------------------|
-| 0.1.x   | :white_check_mark: |
-| < 0.1   | :x:                |
-
-mcp-armor is in active early development. Only the latest 0.1.x patch
-release receives security fixes. v0.2 will widen this to "latest minor".
+Security fixes target the latest patch of the current minor line (0.9.x).
 
 ## Reporting a Vulnerability
 
@@ -37,6 +31,10 @@ report") — we will pick it up.
 
 In scope:
 
+- Enforcement of inbound and outbound traffic by the proxy.
+- Catalogue drift detection and tool poisoning checks.
+- Control plane permissions, file selection and networking.
+
 - Bypasses of the scanner pipeline (Aho-Corasick → regex → Unicode
   normalization). Includes any new evasion class — homoglyphs, novel
   invisible code points, bidi tricks, encoding round-trips, etc.
@@ -50,8 +48,6 @@ Out of scope (still report them, but they are not security-tier):
 
 - Performance regressions outside the p99 < 5 ms budget.
 - README or documentation typos.
-- v0.2-backlog gaps that are already documented (TOFU keystore, full
-  Sigstore bridge, OTLP gRPC, Windows target).
 
 ## Coordinated Disclosure
 

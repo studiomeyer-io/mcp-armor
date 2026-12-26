@@ -66,6 +66,13 @@ async fn read_frame<R: AsyncBufRead + Unpin>(
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+// Both directions forward only the object that was inspected.
+fn parse_frame(line: &str) -> Option<Value> {
+    serde_json::from_str::<Value>(line)
+        .ok()
+        .filter(Value::is_object)
+}
+
 type PendingRequests = Arc<Mutex<HashMap<String, (String, Option<String>)>>>;
 type ClientOutput = Arc<tokio::sync::Mutex<tokio::io::Stdout>>;
 
@@ -113,6 +120,33 @@ fn request_id_key(id: &Value) -> Result<String, ArmorError> {
     }
 }
 
+fn page_token(envelope: &Value) -> Option<String> {
+    envelope
+        .pointer("/params/cursor")
+        .and_then(Value::as_str)
+        .map(|cursor| blake3::hash(cursor.as_bytes()).to_hex().to_string())
+}
+
+fn catalog_key(identity: &str, page: Option<&str>) -> String {
+    page.map_or_else(
+        || identity.to_owned(),
+        |digest| format!("{identity}#page:{digest}"),
+    )
+}
+
+/// Never store command-line arguments in the audit trail or history.
+fn server_identity(program: &str, args: &[String]) -> String {
+    if args.is_empty() {
+        return program.to_string();
+    }
+    let mut hash = blake3::Hasher::new();
+    for arg in args {
+        hash.update(&(arg.len() as u64).to_le_bytes());
+        hash.update(arg.as_bytes());
+    }
+    format!("{program}#args:{}", hash.finalize().to_hex())
+}
+
 fn register_request(pending: &PendingRequests, envelope: &Value) -> Result<(), ArmorError> {
     let Some(method) = envelope.get("method").and_then(Value::as_str) else {
         return Ok(());
@@ -132,7 +166,11 @@ fn register_request(pending: &PendingRequests, envelope: &Value) -> Result<(), A
             "too many pending requests or duplicate request ID".into(),
         ));
     }
-    let tool = extract_tool_name(envelope);
+    let tool = if method == "tools/list" {
+        page_token(envelope)
+    } else {
+        extract_tool_name(envelope)
+    };
     let metadata_bytes = requests
         .iter()
         .map(|(id, (method, tool))| id.len() + method.len() + tool.as_ref().map_or(0, String::len))
@@ -268,15 +306,24 @@ pub(crate) fn run_drift_check(
         return DriftDecision::PassThrough;
     }
 
+    let unavailable = || {
+        if policy.tools_list_drift_detection == DriftMode::Block {
+            DriftDecision::Replace(
+                json!({"jsonrpc":"2.0","id":envelope.get("id"),"error":{"code":-32001,"message":"Catalogue verification unavailable"}}),
+            )
+        } else {
+            DriftDecision::PassThrough
+        }
+    };
     let mut history = match DriftHistory::load(history_path) {
         Ok(h) => h,
         Err(e) => {
             tracing::error!(
                 error = %e,
                 path = %history_path.display(),
-                "drift: load history failed — passing tools/list through"
+                "drift: load history failed"
             );
-            return DriftDecision::PassThrough;
+            return unavailable();
         }
     };
 
@@ -288,9 +335,9 @@ pub(crate) fn run_drift_check(
             tracing::error!(
                 error = %e,
                 program = program,
-                "drift: observe failed (malformed tools/list?) — passing through"
+                "drift: observe failed (malformed tools/list?)"
             );
-            return DriftDecision::PassThrough;
+            return unavailable();
         }
     };
 
@@ -311,6 +358,7 @@ pub(crate) fn run_drift_check(
                 path = %history_path.display(),
                 "drift: persist history failed — outcome not durable"
             );
+            return unavailable();
         }
     }
 
@@ -445,7 +493,10 @@ pub(crate) fn run_poison_check(
     // uses), so an operator can silence a benign pattern on a trusted
     // upstream without turning Layer 8 off wholesale.
     if !policy.allow_patterns.is_empty() {
-        findings.retain(|f| !policy.allow_patterns.contains(&f.pattern_id));
+        findings.retain(|f| {
+            f.pattern_id == "poison_scan_incomplete"
+                || !policy.allow_patterns.contains(&f.pattern_id)
+        });
     }
     if findings.is_empty() {
         return None;
@@ -490,6 +541,9 @@ fn server_is_allowlisted(program: &str, allow_servers: &[String]) -> bool {
     }
     if allow_servers.iter().any(|s| s == program) {
         return true;
+    }
+    if program.contains("#args:") {
+        return false;
     }
     let basename = std::path::Path::new(program)
         .file_name()
@@ -573,7 +627,8 @@ pub async fn run_proxy(
     // per-envelope hot-path below re-evaluates this against the *current*
     // policy snapshot, so a SIGHUP reload that removes a server from
     // `allow_servers` takes effect on the next message (Round 1 M4 fix).
-    let startup_bypass = server_is_allowlisted(program, &snapshot(&policy).allow_servers);
+    let identity = server_identity(program, args);
+    let startup_bypass = server_is_allowlisted(&identity, &snapshot(&policy).allow_servers);
     if startup_bypass {
         tracing::info!(
             program = program,
@@ -581,8 +636,8 @@ pub async fn run_proxy(
         );
     }
     let program_name = program.to_string();
-    let program_for_in = program.to_string();
-    let program_for_out = program.to_string();
+    let program_for_in = identity.clone();
+    let program_for_out = identity;
 
     let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
     let pending_in = pending.clone();
@@ -604,21 +659,13 @@ pub async fn run_proxy(
             if trimmed.is_empty() {
                 continue;
             }
-            let envelope: Value = match serde_json::from_str(trimmed) {
-                Ok(v) => v,
-                Err(_) => {
-                    // Malformed JSON — pass through unchanged. Upstream will
-                    // reject it with -32700 itself.
-                    let mut out = line.clone();
-                    out.push('\n');
-                    child_stdin.write_all(out.as_bytes()).await?;
-                    continue;
-                }
+            let Some(envelope) = parse_frame(trimmed) else {
+                tracing::warn!("invalid inbound JSON-RPC frame");
+                let error = json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}});
+                write_client(&output_in, format!("{error}\n").as_bytes()).await?;
+                continue;
             };
 
-            // v0.2: fresh snapshot per envelope so a SIGHUP reload between
-            // messages is visible immediately. Cheap struct-clone, drop the
-            // read-lock before any .await.
             let pol: Policy = snapshot(&policy_in);
 
             // v0.6 — Inbound-side drift gate. When the operator has set
@@ -626,9 +673,12 @@ pub async fn run_proxy(
             // `tools_list_drift_inbound_check = true` AND a baseline
             // exists for this program, refuse the request before it
             // reaches the upstream.
-            if let Some(block) =
-                run_drift_check_inbound(&program_for_in, &envelope, &pol, &drift_history_path_in)
-            {
+            if let Some(block) = run_drift_check_inbound(
+                &catalog_key(&program_for_in, page_token(&envelope).as_deref()),
+                &envelope,
+                &pol,
+                &drift_history_path_in,
+            ) {
                 let mut out = serde_json::to_string(&block)?;
                 out.push('\n');
                 write_client(&output_in, out.as_bytes()).await?;
@@ -641,7 +691,7 @@ pub async fn run_proxy(
             // takes effect on the next envelope.
             if server_is_allowlisted(&program_for_in, &pol.allow_servers) {
                 register_request(&pending_in, &envelope)?;
-                let mut out = line;
+                let mut out = serde_json::to_string(&envelope)?;
                 out.push('\n');
                 child_stdin.write_all(out.as_bytes()).await?;
                 continue;
@@ -773,7 +823,7 @@ pub async fn run_proxy(
             }
 
             register_request(&pending_in, &envelope)?;
-            let mut out = line;
+            let mut out = serde_json::to_string(&envelope)?;
             out.push('\n');
             child_stdin.write_all(out.as_bytes()).await?;
         }
@@ -801,34 +851,23 @@ pub async fn run_proxy(
             // swaps in a JSON-RPC error (block mode); `PassThroughWithMeta(value)`
             // swaps in a stamped clone of the original envelope.
             let mut drift_decision: DriftDecision = DriftDecision::PassThrough;
-            if !trimmed.is_empty() {
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some(envelope) = parse_frame(trimmed) else {
+                tracing::warn!("discarding invalid outbound JSON-RPC frame");
+                continue;
+            };
+            {
                 let pol: Policy = snapshot(&policy_out);
-                let envelope = serde_json::from_str::<Value>(trimmed).ok();
-                let request = if let Some(envelope) = &envelope {
-                    take_response_request(&pending, envelope)?
-                } else {
-                    None
-                };
-                // Round 1 M4 fix: outbound also re-evaluates allow_servers
-                // per-line so SIGHUP reloads are honoured symmetrically.
+                let request = take_response_request(&pending, &envelope)?;
                 if !server_is_allowlisted(&program_for_out, &pol.allow_servers) {
                     // v0.3 R1-CRIT fix: thread `pol.scan_confusable` —
                     // see inbound-handler comment above for rationale.
-                    let result: ScanResult = envelope.as_ref().map_or_else(
-                        || {
-                            scanner_out.scan_with_opts(
-                                trimmed,
-                                pol.scan_unicode,
-                                pol.scan_confusable,
-                            )
-                        },
-                        |e| {
-                            scanner_out.scan_json_with_opts(
-                                e,
-                                pol.scan_unicode,
-                                pol.scan_confusable,
-                            )
-                        },
+                    let result = scanner_out.scan_json_with_opts(
+                        &envelope,
+                        pol.scan_unicode,
+                        pol.scan_confusable,
                     );
                     if !result.matched_patterns.is_empty() {
                         // Correlation supplies the original tool name, never a
@@ -839,6 +878,7 @@ pub async fn run_proxy(
                             .all(|p| pol.allow_patterns.contains(p))
                             || request
                                 .as_ref()
+                                .filter(|(method, _)| method == "tools/call")
                                 .and_then(|(_, tool)| tool.as_deref())
                                 .is_some_and(|tool| {
                                     pol.tool_allows_patterns(tool, &result.matched_patterns)
@@ -848,18 +888,15 @@ pub async fn run_proxy(
                             && request
                                 .as_ref()
                                 .is_none_or(|(method, _)| method == "tools/call")
-                            && envelope.as_ref().is_some_and(|e| {
-                                e.get("method").is_none() && e.get("result").is_some()
-                            });
+                            && envelope.get("method").is_none()
+                            && envelope.get("result").is_some();
                         if block {
-                            if let Some(envelope) = &envelope {
-                                drift_decision = DriftDecision::Replace(block_response(
-                                    envelope.get("id").cloned().unwrap_or(Value::Null),
-                                    &result.matched_patterns,
-                                    &result.cve_refs,
-                                    &result.simulation_refs,
-                                ));
-                            }
+                            drift_decision = DriftDecision::Replace(block_response(
+                                envelope.get("id").cloned().unwrap_or(Value::Null),
+                                &result.matched_patterns,
+                                &result.cve_refs,
+                                &result.simulation_refs,
+                            ));
                         }
                         if !allow_pattern {
                             history_out.record("outbound", &result);
@@ -887,16 +924,18 @@ pub async fn run_proxy(
                 // scanner above so allowlisted servers still get drift
                 // coverage — rug-pulls don't care about `allow_servers`.
                 if pol.tools_list_drift_detection != DriftMode::Off || pol.inject_fingerprint_meta {
-                    if let Ok(envelope) = serde_json::from_str::<Value>(trimmed) {
-                        let drift = run_drift_check(
-                            &program_for_out,
-                            &envelope,
-                            &pol,
-                            &drift_history_path_out,
-                        );
-                        if !matches!(drift_decision, DriftDecision::Replace(_)) {
-                            drift_decision = drift;
-                        }
+                    let page = request
+                        .as_ref()
+                        .filter(|(method, _)| method == "tools/list")
+                        .and_then(|(_, page)| page.as_deref());
+                    let drift = run_drift_check(
+                        &catalog_key(&program_for_out, page),
+                        &envelope,
+                        &pol,
+                        &drift_history_path_out,
+                    );
+                    if !matches!(drift_decision, DriftDecision::Replace(_)) {
+                        drift_decision = drift;
                     }
                 }
 
@@ -908,69 +947,57 @@ pub async fn run_proxy(
                 // the residual risk allow-listing doesn't cover. Runs only
                 // on tools/list responses (parse + structural pre-gate)
                 // and only when the operator picked a mode other than Off.
-                // The parse here is independent of the drift block's parse
-                // by design (the two gates have separate enable
-                // conditions); a tools/list response arrives once per
-                // session per server, so the extra parse is off the
-                // per-call hot path. Note: drift ran first and may have
+                // Drift runs first and may have
                 // already pinned this (poisoned) first-sight baseline — a
                 // poison block still returns the error to the client, and
                 // the remediation tells the operator to `drift clear` +
                 // stop trusting the upstream, so the stale baseline is
                 // operationally benign.
                 if pol.tools_list_poison_scan != PoisonMode::Off {
-                    if let Ok(envelope) = serde_json::from_str::<Value>(trimmed) {
-                        if let Some(outcome) = run_poison_check(&program_for_out, &envelope, &pol) {
-                            let patterns = distinct_pattern_ids(&outcome.findings);
-                            if outcome.block.is_some() {
-                                // Actually blocking → record to the "blocked"
-                                // ring + emit the OTLP block span. (In warn
-                                // mode nothing is recorded to the block ring —
-                                // it holds blocks, not detections — so the two
-                                // sinks stay consistent; the README documents
-                                // warn mode as log-only.)
-                                let poison_result = ScanResult {
-                                    verdict: ScanVerdict::Block,
-                                    matched_patterns: patterns.clone(),
-                                    cve_refs: Vec::new(),
-                                    simulation_refs: Vec::new(),
-                                    latency_us: 0,
-                                };
-                                history_out.record("tools_list_poison", &poison_result);
-                                crate::otel::emit_block_span(
-                                    "tools_list_poison",
-                                    &patterns,
-                                    &[],
-                                    0,
-                                );
-                                tracing::warn!(
-                                    program = %program_for_out,
-                                    findings = outcome.findings.len(),
-                                    patterns = ?patterns,
-                                    "tool-description / full-schema poisoning BLOCKED in tools/list (Layer 8)"
-                                );
-                            } else if outcome.eligible {
-                                // Warn mode, block-eligible → this WOULD block
-                                // under `block` mode. Surface at warn.
-                                tracing::warn!(
-                                    program = %program_for_out,
-                                    findings = outcome.findings.len(),
-                                    patterns = ?patterns,
-                                    "tool-description / full-schema poisoning detected in tools/list (Layer 8, warn mode — would block)"
-                                );
-                            } else {
-                                // Low-confidence lone signal → debug, so warn
-                                // logs stay meaningful and don't cry wolf.
-                                tracing::debug!(
-                                    program = %program_for_out,
-                                    findings = outcome.findings.len(),
-                                    patterns = ?patterns,
-                                    "low-confidence tool-description signal in tools/list (Layer 8, not block-eligible)"
-                                );
-                            }
-                            drift_decision =
-                                resolve_outbound_decision(drift_decision, outcome.block);
+                    if let Some(outcome) = run_poison_check(&program_for_out, &envelope, &pol) {
+                        let patterns = distinct_pattern_ids(&outcome.findings);
+                        if outcome.block.is_some() {
+                            // Actually blocking → record to the "blocked"
+                            // ring + emit the OTLP block span. (In warn
+                            // mode nothing is recorded to the block ring —
+                            // it holds blocks, not detections — so the two
+                            // sinks stay consistent; the README documents
+                            // warn mode as log-only.)
+                            let poison_result = ScanResult {
+                                verdict: ScanVerdict::Block,
+                                matched_patterns: patterns.clone(),
+                                cve_refs: Vec::new(),
+                                simulation_refs: Vec::new(),
+                                latency_us: 0,
+                            };
+                            history_out.record("tools_list_poison", &poison_result);
+                            crate::otel::emit_block_span("tools_list_poison", &patterns, &[], 0);
+                            tracing::warn!(
+                                program = %program_for_out,
+                                findings = outcome.findings.len(),
+                                patterns = ?patterns,
+                                "tool-description / full-schema poisoning BLOCKED in tools/list (Layer 8)"
+                            );
+                        } else if outcome.eligible {
+                            // Warn mode, block-eligible → this WOULD block
+                            // under `block` mode. Surface at warn.
+                            tracing::warn!(
+                                program = %program_for_out,
+                                findings = outcome.findings.len(),
+                                patterns = ?patterns,
+                                "tool-description / full-schema poisoning detected in tools/list (Layer 8, warn mode — would block)"
+                            );
+                        } else {
+                            // Low-confidence lone signal → debug, so warn
+                            // logs stay meaningful and don't cry wolf.
+                            tracing::debug!(
+                                program = %program_for_out,
+                                findings = outcome.findings.len(),
+                                patterns = ?patterns,
+                                "low-confidence tool-description signal in tools/list (Layer 8, not block-eligible)"
+                            );
                         }
+                        drift_decision = resolve_outbound_decision(drift_decision, outcome.block);
                     }
                 }
             }
@@ -1002,12 +1029,8 @@ pub async fn run_proxy(
                 // _meta-stamped clone built by
                 // `drift::inject_fingerprint_meta`.
                 DriftDecision::PassThroughWithMeta(stamped) => encode(&stamped)?,
-                // PASS THROUGH — emit the original line unchanged.
-                DriftDecision::PassThrough => {
-                    let mut s = line;
-                    s.push('\n');
-                    s
-                }
+                // PASS THROUGH: serialize the inspected object.
+                DriftDecision::PassThrough => encode(&envelope)?,
             };
             write_client(&output, payload.as_bytes()).await?;
         }
@@ -1147,6 +1170,34 @@ fn extract_scan_target(envelope: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalogs_are_scoped_to_arguments_and_request_pages() {
+        let one = server_identity("runner", &["first".into()]);
+        let two = server_identity("runner", &["second".into()]);
+        assert_ne!(one, two);
+        assert!(!one.contains("first"));
+        assert!(!server_is_allowlisted(&one, &["runner".into()]));
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let request = json!({"id":7,"method":"tools/list","params":{"cursor":"part two"}});
+        register_request(&pending, &request).expect("register");
+        let (_, page) = take_response_request(&pending, &json!({"id":7,"result":{"tools":[]}}))
+            .expect("response")
+            .expect("metadata");
+        assert_ne!(catalog_key(&one, None), catalog_key(&one, page.as_deref()));
+        assert_eq!(page_token(&request), page);
+    }
+
+    #[test]
+    fn both_directions_require_a_supported_object() {
+        for token in [r#""\uD800""#, r#""\uDC00""#] {
+            assert!(parse_frame(&format!(r#"{{"value":{token}}}"#)).is_none());
+        }
+        let nested = format!("{}0{}", "[".repeat(129), "]".repeat(129));
+        assert!(parse_frame(&format!(r#"{{"value":{nested}}}"#)).is_none());
+        assert!(parse_frame("[]").is_none());
+        assert!(parse_frame("{}").is_some());
+    }
 
     #[tokio::test]
     async fn frame_reader_enforces_limit_before_newline_or_eof() {

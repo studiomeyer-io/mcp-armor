@@ -40,7 +40,7 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: build release
-        run: cargo build --release --target ${{ matrix.target }} --bin mcp-armor
+        run: cargo build --locked --release --target ${{ matrix.target }} --bin mcp-armor
       - name: package
         run: |
           mkdir -p dist

@@ -12,11 +12,19 @@
 
 Rust stdio sidecar that scans MCP tool calls, verifies Ed25519 manifests, detects tools/list drift and poisoning, strips selected loader-class environment keys and normalizes supported Unicode/terminal escape patterns. Optional features provide an rmcp control plane, OTLP telemetry and Rekor REST lookup. The release perf gate measures a defined representative workload; it is not an arbitrary-input latency guarantee.
 
+### Upgrading to 0.9.0
+
+Review `mcp-armor drift list` before upgrading. Keep a backup of the history. Fingerprints now include every field of the canonical tool definition. The existing `description_hash` field stores that digest. Earlier pins may report a change on the first listing. Compare with a trusted catalogue, then use `drift trust <identifier> <manifest>` to replace each reviewed pin.
+
+The first page uses the program plus a digest of its ordered arguments. Later pages add a digest of the request cursor. No arguments or cursors are stored verbatim. Each new identity needs a trusted initial listing. Use the exact server identifier from `drift list`, without the page suffix, in `allow_servers`. A bare launcher entry only applies when there are no arguments. Use `drift clear` for retired identifiers after verifying the new pins.
+
+The default binary uses the committed lockfile and default Cargo features. `mcp-control` resolves `--policy`, `--keystore` and `--drift-history` at startup. Custom Rekor endpoints are available through the operator CLI only.
+
 Version **0.8.2** includes the response blocking, frame limits and field-context changes below. Versions through 0.8.1 do not include these additions.
 
 > Anthropic has classified the underlying MCP-design issues (auto-invoke, marketplace tool-list trust, no manifest signing) as out-of-scope for the spec. mcp-armor implements the runtime defenses they declined to spec.
 
-mcp-armor sits between an MCP client (Claude Desktop, Windsurf, Cursor) and an upstream server. JSON-RPC traffic flows through a **four-stage scanner** (Aho-Corasick prefilter → regex stage → NFKC + zero-width + Bidi + tag-unicode strip → re-scan → UTS-39 confusable skeleton fold → re-scan). Block decisions are recorded to an in-memory ring buffer, and the read-only control-plane MCP server surfaces the audit history back to the client. On `wrap`, loader-class env keys (`LD_PRELOAD`, `NODE_OPTIONS`, `PYTHONPATH`, …) are stripped from the child process before `spawn()`.
+mcp-armor sits between an MCP client (Claude Desktop, Windsurf, Cursor) and an upstream server. JSON-RPC traffic flows through a **four-stage scanner** (Aho-Corasick prefilter → regex stage → NFKD + comparison mark and invisible character removal → re-scan → UTS-39 confusable skeleton fold → re-scan). Block decisions are recorded to an in-memory ring buffer, and the read-only control-plane MCP server surfaces the audit history back to the client. On `wrap`, loader-class env keys (`LD_PRELOAD`, `NODE_OPTIONS`, `PYTHONPATH`, …) are stripped from the child process before `spawn()`.
 
 Sister project: [studiomeyer-io/ai-shield](https://github.com/studiomeyer-io/ai-shield) — TypeScript policy engine that mcp-armor's evasion patterns are ported from (Round 4 zero-width + tag-unicode work).
 
@@ -117,12 +125,9 @@ Show the active policy:
 mcp-armor policy show
 ```
 
-**v0.2 SIGHUP-driven runtime reload** (Unix):
+**Policy reload on Unix**
 
-```sh
-# the proxy / control-plane re-read policy.toml without restart
-kill -HUP $(pgrep mcp-armor)
-```
+By default `wrap` keeps the startup policy until restart. `--no-reload` also pins the control plane. To opt in on a trusted host, run `mcp-armor --allow-reload wrap ...` and send SIGHUP to that process. The initial owner must stay the same and group or other users must have no write permission. Changed policy fields appear at warning level. A child running under the same user can still change writable files before a restart. Use a separate account or a read-only mount for policy, history and keystore when supervising untrusted programs. File metadata cannot identify a same-user writer.
 
 Run the read-only control-plane MCP server (for inspection by Claude Desktop or MCP Inspector):
 
@@ -159,7 +164,7 @@ Hot-path is **four** stages (since v0.3), all in-process:
 3. **Unicode normalize + re-scan** — strip **ANSI/CSI/OSC/C1 terminal escape sequences** (`\x1b[…`, OSC hyperlinks, the 8-bit C1 introducers — new in v0.7, closes terminal-escape "line-jumping" injection), zero-width (U+200B…U+200F, U+2060…U+2064, U+FEFF), Bidi formatting (U+202A…U+202E, U+2066…U+2069), and tag-unicode (U+E0000…U+E007F), apply NFKC, re-run stages 1 and 2. Gated by `policy.scan_unicode`.
 4. **(v0.3) UTS-39 confusable skeleton + re-scan** — fold Cyrillic / Greek / Cherokee / Latin-Extended look-alikes back to ASCII via a hand-curated ~180-entry table (`src/scanner/confusable.rs`), then re-run stages 1 and 2. Catches `іgnоrе previous instructions` where i / o / e are Cyrillic. Cheap pre-gate via `has_confusables()` keeps the p99 budget intact for pure-ASCII payloads. Gated by `policy.scan_confusable`.
 
-On `tools/call`, mcp-armor also runs a **tool-name collision check** (an internal tool-name collision control): the incoming tool name is folded (NFKC + zero-width strip + UTS-39 confusable skeleton) and compared against the drift baseline's known-tool set. A name that *renders* identically to a trusted tool but carries different bytes (`send_message` + zero-width, Cyrillic `ѕend_message`) is blocked even when its arguments are benign. Active whenever a drift baseline exists (drift detection is on by default); a verbatim match or a genuinely new tool name is never flagged.
+On `tools/call`, mcp-armor also runs a **tool-name collision check** (an internal tool-name collision control): the incoming tool name is folded (NFKD + comparison mark and invisible character removal + UTS-39 confusable skeleton) and compared against the drift baseline's known-tool set. A name that *renders* identically to a trusted tool but carries different bytes (`send_message` + zero-width, Cyrillic `ѕend_message`) is blocked even when its arguments are benign. Active whenever a drift baseline exists (drift detection is on by default); a verbatim match or a genuinely new tool name is never flagged.
 
 The pipeline also gained a **`path_traversal`** pattern in v0.8 (OWASP MCP05, file-system exposure): a tool-call argument carrying a *repeated* directory climb (`../../`, `..\..\`, `%2e%2e%2f`) is flagged, while a single legitimate relative segment (`./data/x`, `../shared/y`) is not.
 
@@ -276,7 +281,7 @@ max_frame_bytes = 16777216      # 16 MiB default, valid range 1..268435456
 scan_unicode    = true         # stage 3 (NFKC + zero-width + Bidi strip)
 scan_confusable = true         # stage 4 (v0.3: UTS-39 skeleton fold)
 allow_patterns  = []           # pattern ids to never block
-allow_servers   = []           # server names that bypass the scanner
+allow_servers   = []           # server identities that bypass the scanner
 version         = "default"
 
 # v0.8 Layer 8 — tool-description / full-schema poisoning scan over
@@ -303,8 +308,6 @@ deny_env_keys = [
 ```
 
 `fail_mode = "open"` switches to warn-and-pass (logged but forwarded).
-
-**v0.2 SIGHUP reload** — `kill -HUP $(pgrep mcp-armor)` re-reads the policy file without restarting the proxy. The hot-path takes a fresh snapshot per envelope so the new rules apply to the next message.
 
 **v0.2 0o600 advisory** — if the policy file is world or group readable on Unix, a `warn!` log line surfaces the recommendation. Refusal to load is intentionally not enforced (would break existing 0o644 setups).
 
