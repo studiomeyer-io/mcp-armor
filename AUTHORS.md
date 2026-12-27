@@ -13,6 +13,9 @@ This project is developed in a human-in-the-loop workflow with Anthropic's
 Claude models. Their contributions are credited here and in the
 `Co-Authored-By` trailers of the commits they co-wrote.
 
+- **Claude Mythos 5.2**: the security review behind 0.9.0 and its
+  follow-up, which pins catalogue pages by their position in the cursor
+  chain and folds tool names with the scanner's normaliser.
 - **Claude Fable 5** — v0.8 Layer 8 (tool-description / full-schema
   poisoning detection), the `path_traversal` scanner pattern, and the
   2026-07-03 CVE-feed refresh.

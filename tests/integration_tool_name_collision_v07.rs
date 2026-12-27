@@ -124,3 +124,62 @@ fn unrelated_new_tool_against_real_baseline_is_not_a_collision() {
         Some("send_message".to_string())
     );
 }
+
+/// Characters that render as nothing, or as a mark on the neighbouring
+/// letter, must not make a look-alike name read as a new tool. The folded
+/// comparison uses the same normaliser as the payload scanner.
+#[test]
+fn ignorable_and_combining_characters_do_not_hide_a_collision() {
+    let known = vec!["send_message".to_string()];
+    for hidden in [
+        '\u{00AD}',  // soft hyphen
+        '\u{034F}',  // combining grapheme joiner
+        '\u{061C}',  // Arabic letter mark
+        '\u{115F}',  // Hangul choseong filler
+        '\u{180E}',  // Mongolian vowel separator
+        '\u{2065}',  // unassigned default ignorable
+        '\u{3164}',  // Hangul filler
+        '\u{FE0F}',  // variation selector 16
+        '\u{E0100}', // variation selector 17
+        '\u{0301}',  // combining acute accent
+    ] {
+        let attacker = format!("send{hidden}_message");
+        assert_eq!(fold_identifier(&attacker), "send_message", "{hidden:?}");
+        assert_eq!(
+            tool_name_collision(&attacker, &known),
+            Some("send_message".to_string()),
+            "{hidden:?}"
+        );
+    }
+}
+
+/// A terminal escape sequence inside the name, and a mix of homoglyph and
+/// hidden character, fold to the trusted name as well.
+#[test]
+fn escape_sequences_and_mixed_tricks_do_not_hide_a_collision() {
+    let known = vec!["send_message".to_string()];
+    for attacker in [
+        "send\u{1B}[0m_message",
+        "\u{0455}end\u{00AD}_m\u{0435}ssage",
+        "s\u{00E9}nd_message",
+    ] {
+        assert_eq!(
+            tool_name_collision(attacker, &known),
+            Some("send_message".to_string()),
+            "{attacker:?}"
+        );
+    }
+}
+
+/// The stricter fold flags nothing that is the tool itself or unrelated.
+#[test]
+fn the_stricter_fold_leaves_real_and_unrelated_names_alone() {
+    let known = vec![
+        "send_message".to_string(),
+        "r\u{00E9}sum\u{00E9}".to_string(),
+    ];
+    assert_eq!(tool_name_collision("send_message", &known), None);
+    assert_eq!(tool_name_collision("r\u{00E9}sum\u{00E9}", &known), None);
+    assert_eq!(tool_name_collision("send_messages", &known), None);
+    assert_eq!(tool_name_collision("\u{00AD}\u{FE0F}", &known), None);
+}

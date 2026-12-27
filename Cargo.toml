@@ -9,6 +9,7 @@ repository = "https://github.com/studiomeyer-io/mcp-armor"
 homepage = "https://github.com/studiomeyer-io/mcp-armor"
 authors = [
     "Matthias Meyer (StudioMeyer) <hi@studiomeyer.io>",
+    "Claude Mythos 5.2 (AI co-author) <noreply@anthropic.com>",
     "Claude Fable 5 (AI co-author) <noreply@anthropic.com>",
     "Claude Opus 4.8 (AI co-author) <noreply@anthropic.com>",
 ]

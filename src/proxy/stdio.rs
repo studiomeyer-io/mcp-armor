@@ -17,7 +17,7 @@ use crate::scanner::tool_poison::{
 };
 use crate::scanner::{ScanResult, ScanVerdict, Scanner};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -29,6 +29,9 @@ use tokio::process::{Child, Command};
 pub const MAX_FRAME_BYTES: usize = crate::policy::loader::DEFAULT_MAX_FRAME_BYTES;
 const MAX_PENDING_REQUESTS: usize = 4096;
 const MAX_PENDING_METADATA_BYTES: usize = 16 * 1024 * 1024;
+/// Cursors remembered per session. The oldest is forgotten first; a request
+/// that still uses it is then reported as drift.
+const MAX_ISSUED_CURSORS: usize = 4096;
 const EOF_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 async fn read_frame<R: AsyncBufRead + Unpin>(
@@ -73,7 +76,65 @@ fn parse_frame(line: &str) -> Option<Value> {
         .filter(Value::is_object)
 }
 
-type PendingRequests = Arc<Mutex<HashMap<String, (String, Option<String>)>>>;
+type PendingRequests = Arc<Mutex<HashMap<String, PendingRequest>>>;
+type CatalogueCursors = Arc<Mutex<IssuedCursors>>;
+
+/// What the proxy keeps about a forwarded request until its response arrives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingRequest {
+    method: String,
+    /// Tool name of a `tools/call`.
+    tool: Option<String>,
+    /// Catalogue page of a `tools/list`.
+    page: Option<CataloguePage>,
+}
+
+/// Where a `tools/list` request sits in the catalogue of the upstream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CataloguePage {
+    /// 1-based position in the chain of cursors the upstream issued in this
+    /// session. `cursor_digest` is what 0.9.0 used as the page key.
+    Numbered {
+        number: u32,
+        cursor_digest: Option<String>,
+    },
+    /// The request carries a cursor the upstream did not issue for its tools
+    /// catalogue in this session, so its response cannot be placed.
+    Unplaced,
+}
+
+impl CataloguePage {
+    const FIRST: Self = Self::Numbered {
+        number: 1,
+        cursor_digest: None,
+    };
+}
+
+/// Cursors the upstream issued for its tools catalogue in this session, by
+/// digest, with the page each one leads to. The page of a request comes from
+/// here and never from the cursor text: a server is free to rotate its
+/// cursors, and a client must not carry them into another session.
+#[derive(Default)]
+struct IssuedCursors {
+    pages: HashMap<String, u32>,
+    order: VecDeque<String>,
+}
+
+impl IssuedCursors {
+    /// The latest answer decides where a cursor leads. A chain that hands
+    /// out an earlier cursor again is then compared with the following pin.
+    fn issue(&mut self, cursor: &str, page: u32) {
+        let digest = cursor_digest(cursor);
+        if self.pages.insert(digest.clone(), page).is_none() {
+            self.order.push_back(digest);
+            if self.order.len() > MAX_ISSUED_CURSORS {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.pages.remove(&oldest);
+                }
+            }
+        }
+    }
+}
 type ClientOutput = Arc<tokio::sync::Mutex<tokio::io::Stdout>>;
 
 async fn write_client(output: &ClientOutput, payload: &[u8]) -> io::Result<()> {
@@ -120,18 +181,38 @@ fn request_id_key(id: &Value) -> Result<String, ArmorError> {
     }
 }
 
-fn page_token(envelope: &Value) -> Option<String> {
-    envelope
-        .pointer("/params/cursor")
-        .and_then(Value::as_str)
-        .map(|cursor| blake3::hash(cursor.as_bytes()).to_hex().to_string())
+fn cursor_digest(cursor: &str) -> String {
+    blake3::hash(cursor.as_bytes()).to_hex().to_string()
 }
 
-fn catalog_key(identity: &str, page: Option<&str>) -> String {
-    page.map_or_else(
-        || identity.to_owned(),
-        |digest| format!("{identity}#page:{digest}"),
-    )
+/// Place a `tools/list` request in the catalogue. A request without a
+/// cursor, or with a null one, asks for the first page.
+fn catalogue_page(envelope: &Value, cursors: &CatalogueCursors) -> CataloguePage {
+    match envelope.pointer("/params/cursor") {
+        None | Some(Value::Null) => CataloguePage::FIRST,
+        Some(Value::String(cursor)) => {
+            let digest = cursor_digest(cursor);
+            let number = cursors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pages
+                .get(&digest)
+                .copied();
+            number.map_or(CataloguePage::Unplaced, |number| CataloguePage::Numbered {
+                number,
+                cursor_digest: Some(digest),
+            })
+        }
+        Some(_) => CataloguePage::Unplaced,
+    }
+}
+
+/// History key the inbound gate looks up for a request.
+fn requested_catalogue_key(identity: &str, page: Option<&CataloguePage>) -> String {
+    match page {
+        Some(CataloguePage::Numbered { number, .. }) => drift::page_key(identity, *number),
+        _ => identity.to_owned(),
+    }
 }
 
 /// Never store command-line arguments in the audit trail or history.
@@ -147,7 +228,11 @@ fn server_identity(program: &str, args: &[String]) -> String {
     format!("{program}#args:{}", hash.finalize().to_hex())
 }
 
-fn register_request(pending: &PendingRequests, envelope: &Value) -> Result<(), ArmorError> {
+fn register_request(
+    pending: &PendingRequests,
+    envelope: &Value,
+    page: Option<CataloguePage>,
+) -> Result<(), ArmorError> {
     let Some(method) = envelope.get("method").and_then(Value::as_str) else {
         return Ok(());
     };
@@ -166,29 +251,38 @@ fn register_request(pending: &PendingRequests, envelope: &Value) -> Result<(), A
             "too many pending requests or duplicate request ID".into(),
         ));
     }
-    let tool = if method == "tools/list" {
-        page_token(envelope)
-    } else {
-        extract_tool_name(envelope)
+    let request = PendingRequest {
+        method: method.to_string(),
+        tool: extract_tool_name(envelope),
+        page: page.filter(|_| method == "tools/list"),
+    };
+    let size = |id: &str, request: &PendingRequest| {
+        let digest = match &request.page {
+            Some(CataloguePage::Numbered {
+                cursor_digest: Some(digest),
+                ..
+            }) => digest.len(),
+            _ => 0,
+        };
+        id.len() + request.method.len() + request.tool.as_ref().map_or(0, String::len) + digest
     };
     let metadata_bytes = requests
         .iter()
-        .map(|(id, (method, tool))| id.len() + method.len() + tool.as_ref().map_or(0, String::len))
+        .map(|(id, request)| size(id, request))
         .sum::<usize>();
-    let new_bytes = id.len() + method.len() + tool.as_ref().map_or(0, String::len);
-    if new_bytes > MAX_PENDING_METADATA_BYTES.saturating_sub(metadata_bytes) {
+    if size(&id, &request) > MAX_PENDING_METADATA_BYTES.saturating_sub(metadata_bytes) {
         return Err(ArmorError::InvalidPattern(
             "pending request metadata exceeds 16 MiB limit".into(),
         ));
     }
-    requests.insert(id, (method.to_string(), tool));
+    requests.insert(id, request);
     Ok(())
 }
 
 fn take_response_request(
     pending: &PendingRequests,
     envelope: &Value,
-) -> Result<Option<(String, Option<String>)>, ArmorError> {
+) -> Result<Option<PendingRequest>, ArmorError> {
     if envelope.get("method").is_some()
         || (envelope.get("result").is_none() && envelope.get("error").is_none())
     {
@@ -250,18 +344,23 @@ pub(crate) enum DriftDecision {
 /// flock-serialised so two concurrent `wrap` processes booting against
 /// the same upstream cannot race on the first-sight baseline.
 ///
-/// Errors during load/persist are logged at `error` and the envelope
-/// passes through — drift detection must never *block* a legitimate
-/// response just because the history file is unreadable.
+/// Errors during load/persist are logged at `error`. In warn mode the
+/// envelope passes through; in block mode the catalogue is refused, because
+/// an unreadable history must not turn every page into a first sight.
+///
+/// `identity` names the catalogue and `page` the position of this response
+/// in it. Every page has its own pin, see [`DriftHistory::observe_page`].
 ///
 /// v0.6 — `policy` is now passed in to make the hash-backend + JCS +
 /// fingerprint-meta toggles visible to the drift pipeline.
 pub(crate) fn run_drift_check(
-    program: &str,
+    identity: &str,
+    page: &CataloguePage,
     envelope: &Value,
     policy: &Policy,
     history_path: &std::path::Path,
 ) -> DriftDecision {
+    let program = identity;
     let mode = policy.tools_list_drift_detection;
     if mode == DriftMode::Off {
         return DriftDecision::PassThrough;
@@ -315,58 +414,72 @@ pub(crate) fn run_drift_check(
             DriftDecision::PassThrough
         }
     };
-    let mut history = match DriftHistory::load(history_path) {
-        Ok(h) => h,
-        Err(e) => {
-            tracing::error!(
-                error = %e,
-                path = %history_path.display(),
-                "drift: load history failed"
+    let now = drift::now_iso();
+    let (number, legacy_key) = match page {
+        CataloguePage::Numbered {
+            number,
+            cursor_digest,
+        } => (
+            *number,
+            cursor_digest
+                .as_ref()
+                .map(|digest| format!("{identity}#page:{digest}")),
+        ),
+        CataloguePage::Unplaced => {
+            // Without a place in the chain there is no pin to compare with.
+            // Treating the page as a first sight is what a rotating cursor
+            // would otherwise buy.
+            let detail = drift::DriftDetail {
+                pagination: vec![
+                    "the request cursor was not issued by the server in this session; list the catalogue from its first page"
+                        .to_string(),
+                ],
+                current_iso: now,
+                ..drift::DriftDetail::default()
+            };
+            tracing::warn!(
+                program = program,
+                mode = ?mode,
+                "drift: tools/list page cannot be placed in the catalogue, the request cursor is unknown"
             );
-            return unavailable();
+            return if mode == DriftMode::Block {
+                let id = envelope.get("id").cloned().unwrap_or(Value::Null);
+                DriftDecision::Replace(drift_block_response(id, program, &detail))
+            } else {
+                DriftDecision::PassThrough
+            };
         }
     };
-
-    let now = drift::now_iso();
+    let program = &drift::page_key(identity, number);
     let opts = policy.drift_fingerprint_opts();
-    let outcome = match history.observe_with_opts(program, envelope, &now, opts) {
-        Ok(o) => o,
+    // One locked read, compare and write. Two `mcp-armor wrap` processes
+    // against the same history cannot overwrite each other's first sights.
+    let (outcome, pin) = match DriftHistory::observe_page_locked(
+        history_path,
+        identity,
+        number,
+        legacy_key.as_deref(),
+        envelope,
+        &now,
+        opts,
+    ) {
+        Ok(observed) => observed,
         Err(e) => {
             tracing::error!(
                 error = %e,
                 program = program,
-                "drift: observe failed (malformed tools/list?)"
-            );
-            return unavailable();
-        }
-    };
-
-    let mutated = match &outcome {
-        DriftKind::Unknown | DriftKind::Match => true,
-        DriftKind::Drift(_) => false,
-    };
-    if mutated {
-        // v0.5 R1 Critic-HIGH + Analyst-W3 fix: persist_locked_merge
-        // re-loads under the flock and merges concurrent additions
-        // before writing. Closes the multi-process lost-update race
-        // that single-process persist_locked has (two `mcp-armor wrap`
-        // instances against the same history file would otherwise
-        // overwrite each other's first-sight entries).
-        if let Err(e) = history.persist_locked_merge(history_path) {
-            tracing::error!(
-                error = %e,
                 path = %history_path.display(),
-                "drift: persist history failed — outcome not durable"
+                "drift: catalogue check failed (unreadable history or malformed tools/list?)"
             );
             return unavailable();
         }
-    }
+    };
 
     match outcome {
         DriftKind::Unknown => {
             tracing::info!(
                 program = program,
-                tools_count = history.find(program).map_or(0, |p| p.tools_count),
+                tools_count = pin.as_ref().map_or(0, |p| p.tools_count),
                 history_path = %history_path.display(),
                 "drift: first-sight baseline written for {}; clear via `mcp-armor drift clear {}` to re-baseline",
                 program,
@@ -375,7 +488,7 @@ pub(crate) fn run_drift_check(
             // v0.6 — even on first-sight, if the operator wants the
             // fingerprint stamped onto the envelope, do that now.
             if policy.inject_fingerprint_meta {
-                if let Some(baseline) = history.find(program) {
+                if let Some(baseline) = &pin {
                     return DriftDecision::PassThroughWithMeta(inject_fingerprint_meta(
                         envelope, baseline,
                     ));
@@ -387,7 +500,7 @@ pub(crate) fn run_drift_check(
             // v0.6 — on Match, stamp the fingerprint into the response
             // envelope if the operator asked for it.
             if policy.inject_fingerprint_meta {
-                if let Some(baseline) = history.find(program) {
+                if let Some(baseline) = &pin {
                     return DriftDecision::PassThroughWithMeta(inject_fingerprint_meta(
                         envelope, baseline,
                     ));
@@ -402,6 +515,7 @@ pub(crate) fn run_drift_check(
                 removed = ?detail.removed,
                 description_changed = ?detail.description_changed,
                 params_changed = detail.params_changed.len(),
+                pagination = ?detail.pagination,
                 mode = ?mode,
                 "drift: tools/list shape changed since baseline {}",
                 detail.baseline_iso
@@ -641,6 +755,8 @@ pub async fn run_proxy(
 
     let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
     let pending_in = pending.clone();
+    let cursors: CatalogueCursors = Arc::new(Mutex::new(IssuedCursors::default()));
+    let cursors_in = cursors.clone();
     let output: ClientOutput = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
     let output_in = output.clone();
 
@@ -667,6 +783,8 @@ pub async fn run_proxy(
             };
 
             let pol: Policy = snapshot(&policy_in);
+            let page = drift::looks_like_tools_list_request(&envelope)
+                .then(|| catalogue_page(&envelope, &cursors_in));
 
             // v0.6 — Inbound-side drift gate. When the operator has set
             // `tools_list_drift_detection = "block"` AND
@@ -674,7 +792,7 @@ pub async fn run_proxy(
             // exists for this program, refuse the request before it
             // reaches the upstream.
             if let Some(block) = run_drift_check_inbound(
-                &catalog_key(&program_for_in, page_token(&envelope).as_deref()),
+                &requested_catalogue_key(&program_for_in, page.as_ref()),
                 &envelope,
                 &pol,
                 &drift_history_path_in,
@@ -690,7 +808,7 @@ pub async fn run_proxy(
             // a SIGHUP reload that removes a server from `allow_servers`
             // takes effect on the next envelope.
             if server_is_allowlisted(&program_for_in, &pol.allow_servers) {
-                register_request(&pending_in, &envelope)?;
+                register_request(&pending_in, &envelope, page)?;
                 let mut out = serde_json::to_string(&envelope)?;
                 out.push('\n');
                 child_stdin.write_all(out.as_bytes()).await?;
@@ -822,7 +940,7 @@ pub async fn run_proxy(
                 );
             }
 
-            register_request(&pending_in, &envelope)?;
+            register_request(&pending_in, &envelope, page)?;
             let mut out = serde_json::to_string(&envelope)?;
             out.push('\n');
             child_stdin.write_all(out.as_bytes()).await?;
@@ -878,8 +996,8 @@ pub async fn run_proxy(
                             .all(|p| pol.allow_patterns.contains(p))
                             || request
                                 .as_ref()
-                                .filter(|(method, _)| method == "tools/call")
-                                .and_then(|(_, tool)| tool.as_deref())
+                                .filter(|request| request.method == "tools/call")
+                                .and_then(|request| request.tool.as_deref())
                                 .is_some_and(|tool| {
                                     pol.tool_allows_patterns(tool, &result.matched_patterns)
                                 });
@@ -887,7 +1005,7 @@ pub async fn run_proxy(
                             && pol.tool_response_mode == ToolResponseMode::Block
                             && request
                                 .as_ref()
-                                .is_none_or(|(method, _)| method == "tools/call")
+                                .is_none_or(|request| request.method == "tools/call")
                             && envelope.get("method").is_none()
                             && envelope.get("result").is_some();
                         if block {
@@ -923,13 +1041,11 @@ pub async fn run_proxy(
                 // pre-gate) and mode != Off. Decoupled from the
                 // scanner above so allowlisted servers still get drift
                 // coverage — rug-pulls don't care about `allow_servers`.
+                let page = request.as_ref().and_then(|request| request.page.as_ref());
                 if pol.tools_list_drift_detection != DriftMode::Off || pol.inject_fingerprint_meta {
-                    let page = request
-                        .as_ref()
-                        .filter(|(method, _)| method == "tools/list")
-                        .and_then(|(_, page)| page.as_deref());
                     let drift = run_drift_check(
-                        &catalog_key(&program_for_out, page),
+                        &program_for_out,
+                        page.unwrap_or(&CataloguePage::FIRST),
                         &envelope,
                         &pol,
                         &drift_history_path_out,
@@ -998,6 +1114,25 @@ pub async fn run_proxy(
                             );
                         }
                         drift_decision = resolve_outbound_decision(drift_decision, outcome.block);
+                    }
+                }
+
+                // The client can only follow a cursor it receives. Remember
+                // where the cursor of a forwarded catalogue page leads, so
+                // the request that uses it is placed by position.
+                if let Some(CataloguePage::Numbered { number, .. }) = page {
+                    if !matches!(drift_decision, DriftDecision::Replace(_))
+                        && drift::looks_like_tools_list_response(&envelope)
+                    {
+                        if let Some(cursor) = envelope
+                            .pointer("/result/nextCursor")
+                            .and_then(Value::as_str)
+                        {
+                            cursors
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .issue(cursor, number.saturating_add(1));
+                        }
                     }
                 }
             }
@@ -1085,7 +1220,7 @@ pub(crate) const TOOL_NAME_COLLISION_SIMULATION: &str = "ARMOR-SIM-TOOL-NAME-COL
 /// Returns `Some(impersonated_known_name)` only when ALL of:
 /// - `tool_name` is `Some` (the envelope is a `tools/call`),
 /// - drift detection is not `Off` (otherwise no baseline is maintained),
-/// - a baseline exists for `program`, and
+/// - a baseline exists for `program`, on any page of its catalogue, and
 /// - [`tool_name_collision`] fires (the raw name folds to a known tool
 ///   but is not byte-equal to it).
 ///
@@ -1117,8 +1252,11 @@ fn detect_tool_name_collision(
             return None;
         }
     };
-    let baseline = history.find(program)?;
-    let known: Vec<String> = baseline.tools.iter().map(|t| t.name.clone()).collect();
+    // A catalogue may span several pages. Each one contributes known names.
+    let known: Vec<String> = history
+        .catalogue(program)
+        .flat_map(|page| page.tools.iter().map(|t| t.name.clone()))
+        .collect();
     tool_name_collision(raw_name, &known)
 }
 
@@ -1172,20 +1310,148 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalogs_are_scoped_to_arguments_and_request_pages() {
+    fn catalogs_are_scoped_to_arguments_and_numbered_pages() {
         let one = server_identity("runner", &["first".into()]);
         let two = server_identity("runner", &["second".into()]);
         assert_ne!(one, two);
         assert!(!one.contains("first"));
         assert!(!server_is_allowlisted(&one, &["runner".into()]));
+
+        let cursors: CatalogueCursors = Arc::new(Mutex::new(IssuedCursors::default()));
+        cursors.lock().expect("lock").issue("part two", 2);
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let request = json!({"id":7,"method":"tools/list","params":{"cursor":"part two"}});
-        register_request(&pending, &request).expect("register");
-        let (_, page) = take_response_request(&pending, &json!({"id":7,"result":{"tools":[]}}))
+        let page = catalogue_page(&request, &cursors);
+        register_request(&pending, &request, Some(page.clone())).expect("register");
+        let stored = take_response_request(&pending, &json!({"id":7,"result":{"tools":[]}}))
             .expect("response")
             .expect("metadata");
-        assert_ne!(catalog_key(&one, None), catalog_key(&one, page.as_deref()));
-        assert_eq!(page_token(&request), page);
+        assert_eq!(stored.page, Some(page.clone()));
+        // The key carries the position. The cursor text appears nowhere.
+        let key = requested_catalogue_key(&one, Some(&page));
+        assert_eq!(key, format!("{one}#page:2"));
+        assert_eq!(requested_catalogue_key(&one, None), one);
+        assert!(!format!("{page:?}").contains("part two"));
+    }
+
+    #[test]
+    fn a_request_is_placed_by_the_cursor_chain_of_the_session() {
+        let cursors: CatalogueCursors = Arc::new(Mutex::new(IssuedCursors::default()));
+        let list = |params: Value| json!({"id": 1, "method": "tools/list", "params": params});
+
+        // No cursor and a null cursor ask for the first page.
+        assert_eq!(
+            catalogue_page(&json!({"id": 1, "method": "tools/list"}), &cursors),
+            CataloguePage::FIRST
+        );
+        assert_eq!(
+            catalogue_page(&list(json!({})), &cursors),
+            CataloguePage::FIRST
+        );
+        assert_eq!(
+            catalogue_page(&list(json!({"cursor": null})), &cursors),
+            CataloguePage::FIRST
+        );
+
+        // A cursor nobody issued, an empty one and a non-string cannot be placed.
+        for cursor in [
+            json!("never issued"),
+            json!(""),
+            json!(2),
+            json!({"page": 2}),
+        ] {
+            assert_eq!(
+                catalogue_page(&list(json!({ "cursor": cursor })), &cursors),
+                CataloguePage::Unplaced
+            );
+        }
+
+        cursors.lock().expect("lock").issue("abc", 2);
+        let placed = catalogue_page(&list(json!({"cursor": "abc"})), &cursors);
+        assert!(matches!(placed, CataloguePage::Numbered { number: 2, .. }));
+
+        // The latest answer of the server decides where a cursor leads.
+        cursors.lock().expect("lock").issue("abc", 3);
+        let placed = catalogue_page(&list(json!({"cursor": "abc"})), &cursors);
+        assert!(matches!(placed, CataloguePage::Numbered { number: 3, .. }));
+    }
+
+    #[test]
+    fn issued_cursors_are_bounded_and_forget_the_oldest() {
+        let mut issued = IssuedCursors::default();
+        for index in 0..=MAX_ISSUED_CURSORS {
+            issued.issue(&format!("cursor {index}"), 2);
+        }
+        assert_eq!(issued.pages.len(), MAX_ISSUED_CURSORS);
+        assert_eq!(issued.order.len(), MAX_ISSUED_CURSORS);
+        assert!(!issued.pages.contains_key(&cursor_digest("cursor 0")));
+        assert!(issued.pages.contains_key(&cursor_digest("cursor 1")));
+        // Issuing a known cursor again does not grow the bookkeeping.
+        issued.issue("cursor 1", 5);
+        assert_eq!(issued.order.len(), MAX_ISSUED_CURSORS);
+        assert_eq!(issued.pages[&cursor_digest("cursor 1")], 5);
+    }
+
+    #[test]
+    fn only_a_catalogue_request_keeps_a_page() {
+        let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
+        let call =
+            json!({"id": 1, "method": "tools/call", "params": {"name": "echo", "cursor": "x"}});
+        register_request(&pending, &call, Some(CataloguePage::Unplaced)).expect("register");
+        let stored = take_response_request(&pending, &json!({"id": 1, "result": {}}))
+            .expect("ID")
+            .expect("metadata");
+        assert_eq!(stored.page, None);
+        assert_eq!(stored.tool.as_deref(), Some("echo"));
+    }
+
+    #[test]
+    fn an_unplaced_page_is_drift_and_never_pinned() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let history = dir.path().join("history.toml");
+        let response = json!({"jsonrpc": "2.0", "id": 4, "result": {"tools": [
+            {"name": "echo", "description": "Echo", "inputSchema": {"type": "object"}}
+        ]}});
+        for (mode, blocked) in [(DriftMode::Block, true), (DriftMode::Warn, false)] {
+            let policy = Policy {
+                tools_list_drift_detection: mode,
+                ..Policy::default()
+            };
+            let decision = run_drift_check(
+                "srv",
+                &CataloguePage::Unplaced,
+                &response,
+                &policy,
+                &history,
+            );
+            match decision {
+                DriftDecision::Replace(error) => {
+                    assert!(blocked);
+                    assert_eq!(error["id"], 4);
+                    assert_eq!(error["error"]["code"], drift::ERR_DRIFT_POLICY_VIOLATION);
+                    assert_eq!(
+                        error["error"]["data"]["drift"]["pagination"]
+                            .as_array()
+                            .expect("pagination")
+                            .len(),
+                        1
+                    );
+                }
+                DriftDecision::PassThrough => assert!(!blocked),
+                DriftDecision::PassThroughWithMeta(_) => panic!("an unplaced page has no pin"),
+            }
+            assert!(DriftHistory::load(&history).expect("history").is_empty());
+        }
+        // A server error for the unknown cursor is not a catalogue page.
+        let policy = Policy {
+            tools_list_drift_detection: DriftMode::Block,
+            ..Policy::default()
+        };
+        let error = json!({"jsonrpc": "2.0", "id": 5, "error": {"code": -32602, "message": "Invalid cursor"}});
+        assert!(matches!(
+            run_drift_check("srv", &CataloguePage::Unplaced, &error, &policy, &history),
+            DriftDecision::PassThrough
+        ));
     }
 
     #[test]
@@ -1259,20 +1525,32 @@ mod tests {
     fn pending_capacity_is_closed_without_evicting_correlation() {
         let pending: PendingRequests = Arc::new(Mutex::new(HashMap::new()));
         for id in 0..MAX_PENDING_REQUESTS {
-            register_request(&pending, &json!({"id": id, "method": "tools/call"}))
+            register_request(&pending, &json!({"id": id, "method": "tools/call"}), None)
                 .expect("capacity");
         }
-        assert!(
-            register_request(&pending, &json!({"id": "overflow", "method": "tools/call"})).is_err()
-        );
+        assert!(register_request(
+            &pending,
+            &json!({"id": "overflow", "method": "tools/call"}),
+            None
+        )
+        .is_err());
         assert!(
             take_response_request(&pending, &json!({"id": 0, "result": {}}))
                 .expect("ID")
                 .is_some()
         );
-        register_request(&pending, &json!({"id": "new", "method": "tools/call"}))
-            .expect("freed slot");
-        assert!(register_request(&pending, &json!({"id": "new", "method": "tools/call"})).is_err());
+        register_request(
+            &pending,
+            &json!({"id": "new", "method": "tools/call"}),
+            None,
+        )
+        .expect("freed slot");
+        assert!(register_request(
+            &pending,
+            &json!({"id": "new", "method": "tools/call"}),
+            None
+        )
+        .is_err());
     }
 
     #[test]
@@ -1281,7 +1559,8 @@ mod tests {
         let huge_name = "x".repeat(MAX_PENDING_METADATA_BYTES);
         assert!(register_request(
             &pending,
-            &json!({"id": 1, "method": "tools/call", "params": {"name": huge_name}})
+            &json!({"id": 1, "method": "tools/call", "params": {"name": huge_name}}),
+            None
         )
         .is_err());
         assert!(pending.lock().expect("lock").is_empty());
@@ -1330,6 +1609,7 @@ mod tests {
         register_request(
             &pending,
             &json!({"id": 1, "method": "tools/call", "params": {"name": "echo"}}),
+            None,
         )
         .expect("register");
         assert!(take_response_request(
@@ -1343,7 +1623,11 @@ mod tests {
             .is_none());
         assert_eq!(
             take_response_request(&pending, &json!({"id": 1, "result": {}})).expect("ID"),
-            Some(("tools/call".into(), Some("echo".into())))
+            Some(PendingRequest {
+                method: "tools/call".into(),
+                tool: Some("echo".into()),
+                page: None,
+            })
         );
         assert!(
             take_response_request(&pending, &json!({"id": 1, "result": {}}))
