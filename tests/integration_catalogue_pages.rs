@@ -26,10 +26,14 @@ impl Session {
     /// The command line stays the same too. The scenario travels in the
     /// environment and does not change the server identity.
     fn start(directory: &Path, scenario: &str) -> Self {
+        Self::start_in_mode(directory, scenario, "block")
+    }
+
+    fn start_in_mode(directory: &Path, scenario: &str, drift_mode: &str) -> Self {
         let policy = directory.join("policy.toml");
         std::fs::write(
             &policy,
-            "fail_mode = \"closed\"\nscan_unicode = true\nversion = \"test\"\ntools_list_drift_detection = \"block\"\n",
+            format!("fail_mode = \"closed\"\nscan_unicode = true\nversion = \"test\"\ntools_list_drift_detection = \"{drift_mode}\"\n"),
         )
         .expect("policy");
         let pid_file = directory.join("upstream.pid");
@@ -233,6 +237,41 @@ fn a_page_after_the_pinned_last_page_is_drift() {
     assert!(passed(&grown[0]));
     assert!(blocked_as_drift(&grown[1]), "{:?}", grown[1]);
     assert_eq!(pins(directory.path()).len(), 2);
+}
+
+#[test]
+fn warn_mode_forwards_drift_and_pins_none_of_it() {
+    let directory = tempfile::tempdir().expect("directory");
+    assert!(walk(directory.path(), "rotating").iter().all(passed));
+    // Everything a pin states, without the time it was last seen.
+    let stated = |directory: &Path| -> Vec<(String, String, Option<bool>, String)> {
+        pins(directory)
+            .into_iter()
+            .map(|pin| {
+                (
+                    pin.program,
+                    pin.aggregate_hash,
+                    pin.next_page,
+                    pin.baseline_iso,
+                )
+            })
+            .collect()
+    };
+    let pinned = stated(directory.path());
+
+    // A changed page, then a catalogue with a third page. Both are forwarded.
+    for (scenario, pages) in [("rotating,changed", 2), ("rotating,three-pages", 3)] {
+        let responses = Session::start_in_mode(directory.path(), scenario, "warn").walk();
+        assert_eq!(responses.len(), pages, "{responses:?}");
+        assert!(responses.iter().all(passed), "{responses:?}");
+        // The pins are what the first listing wrote.
+        assert_eq!(stated(directory.path()), pinned);
+        assert_eq!(pinned.len(), 2);
+        assert_eq!(pinned[1].2, Some(false));
+    }
+    // So block mode still objects.
+    let blocked = walk(directory.path(), "rotating,changed");
+    assert!(blocked_as_drift(&blocked[1]), "{:?}", blocked[1]);
 }
 
 #[test]
