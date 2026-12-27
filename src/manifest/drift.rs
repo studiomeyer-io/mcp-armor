@@ -111,6 +111,11 @@ pub const META_FINGERPRINT_KEY: &str = "dev.studiomeyer/armor.fingerprint";
 /// shape change; v0.5 ships with schema 1.
 pub const SCHEMA_VERSION: u32 = 1;
 
+/// Highest page of one catalogue that is pinned or compared. A server that
+/// chains more pages than this is reported as drift, so neither the history
+/// file nor the listing grows without bound.
+pub const MAX_CATALOGUE_PAGES: u32 = 1024;
+
 /// Permission bits for the history file on Unix. `0o600` = read/write
 /// owner-only. Applied before the first write — no world-readable
 /// race window.
@@ -267,6 +272,12 @@ pub struct ProgramBaseline {
     /// explicitly cleared / re-trusted.
     #[serde(default)]
     pub jcs_canonical: bool,
+    /// Whether the pinned response named a further page (`nextCursor`).
+    /// `None` on pins written before this was recorded. The first matching
+    /// observation fills it in. It is compared apart from `aggregate_hash`,
+    /// so earlier pins keep matching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_page: Option<bool>,
     #[serde(default)]
     pub tools: Vec<ToolFingerprint>,
 }
@@ -308,6 +319,11 @@ pub struct DriftDetail {
     pub removed: Vec<String>,
     pub description_changed: Vec<String>,
     pub params_changed: Vec<ParamDiff>,
+    /// Changes to the page structure of the catalogue: a page that gained or
+    /// lost its successor, a page past the pinned end, or a request cursor
+    /// the server did not issue. Empty for a single unchanged page layout.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pagination: Vec<String>,
     pub baseline_iso: String,
     pub current_iso: String,
 }
@@ -586,6 +602,7 @@ impl History {
                     aggregate_hash: fp.aggregate_hash.clone(),
                     hash_backend: opts.backend,
                     jcs_canonical: opts.jcs_canonicalize,
+                    next_page: None,
                     tools: fp.tools,
                 });
                 Ok(DriftKind::Unknown)
@@ -604,6 +621,176 @@ impl History {
                 }
             }
         }
+    }
+
+    /// Drift check for one page of a paginated catalogue.
+    ///
+    /// `page` is the 1-based position in the chain of cursors the server
+    /// handed out in this session, never anything derived from the cursor
+    /// text. A server that rotates its cursors is therefore compared against
+    /// the same pin as one that keeps them. Three rules follow from that:
+    ///
+    /// - A later page is a first sight only while the page before it is
+    ///   pinned as having a successor, or is not pinned at all. A page past
+    ///   the pinned end of the catalogue is drift.
+    /// - A page that gains or loses its successor is drift, even when its
+    ///   own tools are unchanged. A new page is how a catalogue grows.
+    /// - `legacy_key` names the pin 0.9.0 wrote for this request cursor. It
+    ///   is compared first and moved to the numbered key on a match, so the
+    ///   upgrade does not turn a changed page into a first sight.
+    pub fn observe_page(
+        &mut self,
+        identity: &str,
+        page: u32,
+        legacy_key: Option<&str>,
+        tools_list: &Value,
+        now: &str,
+        opts: FingerprintOpts,
+    ) -> Result<DriftKind, ArmorError> {
+        let pagination = |note: String, baseline_iso: &str| {
+            DriftKind::Drift(DriftDetail {
+                pagination: vec![note],
+                baseline_iso: baseline_iso.to_string(),
+                current_iso: now.to_string(),
+                ..DriftDetail::default()
+            })
+        };
+        if page == 0 || page > MAX_CATALOGUE_PAGES {
+            return Ok(pagination(
+                format!("page {page} is outside the supported range of 1 to {MAX_CATALOGUE_PAGES}"),
+                "",
+            ));
+        }
+        let next_page = names_next_page(tools_list)?;
+        let key = page_key(identity, page);
+
+        if self.find(&key).is_none() {
+            if let Some(before) = page
+                .checked_sub(1)
+                .filter(|before| *before >= 1)
+                .and_then(|before| self.find(&page_key(identity, before)))
+                .filter(|before| before.next_page == Some(false))
+            {
+                return Ok(pagination(
+                    format!(
+                        "page {page} follows page {}, which is pinned as the last page",
+                        page - 1
+                    ),
+                    &before.baseline_iso,
+                ));
+            }
+            if let Some(legacy) = legacy_key.filter(|legacy| self.find(legacy).is_some()) {
+                if let DriftKind::Drift(mut detail) =
+                    self.observe_with_opts(legacy, tools_list, now, opts)?
+                {
+                    // The pin to review still carries its earlier identifier.
+                    detail
+                        .pagination
+                        .push(format!("compared with the earlier pin {legacy}"));
+                    return Ok(DriftKind::Drift(detail));
+                }
+                self.rekey(legacy, &key, tools_list)?;
+            }
+        }
+
+        let Some(pinned) = self.find(&key).map(|entry| entry.next_page) else {
+            let outcome = self.observe_with_opts(&key, tools_list, now, opts)?;
+            if let Some(entry) = self.find_mut(&key) {
+                entry.next_page = Some(next_page);
+            }
+            return Ok(outcome);
+        };
+
+        let changed = pinned.is_some_and(|pinned| pinned != next_page).then(|| {
+            if next_page {
+                format!("page {page} now names a further page")
+            } else {
+                format!("page {page} no longer names a further page")
+            }
+        });
+        match self.observe_with_opts(&key, tools_list, now, opts)? {
+            DriftKind::Drift(mut detail) => {
+                detail.pagination.extend(changed);
+                Ok(DriftKind::Drift(detail))
+            }
+            outcome => match changed {
+                Some(note) => {
+                    let baseline_iso = self
+                        .find(&key)
+                        .map_or_else(String::new, |entry| entry.baseline_iso.clone());
+                    Ok(pagination(note, &baseline_iso))
+                }
+                None => {
+                    if let Some(entry) = self.find_mut(&key) {
+                        entry.next_page = Some(next_page);
+                    }
+                    Ok(outcome)
+                }
+            },
+        }
+    }
+
+    /// Move the pin at `from` to `to`. The aggregate hash covers the key, so
+    /// it is recomputed from the response that just matched the old pin.
+    fn rekey(&mut self, from: &str, to: &str, tools_list: &Value) -> Result<(), ArmorError> {
+        let Some(position) = self.programs.iter().position(|p| p.program == from) else {
+            return Ok(());
+        };
+        let old = self.programs.remove(position);
+        let fingerprint = fingerprint_with_opts(
+            to,
+            tools_list,
+            FingerprintOpts {
+                backend: old.hash_backend,
+                jcs_canonicalize: old.jcs_canonical,
+            },
+        )?;
+        self.programs.push(ProgramBaseline {
+            program: to.to_string(),
+            aggregate_hash: fingerprint.aggregate_hash,
+            tools_count: fingerprint.tools.len(),
+            tools: fingerprint.tools,
+            next_page: None,
+            ..old
+        });
+        Ok(())
+    }
+
+    /// [`Self::observe_page`] on a fresh snapshot under the writer lock, so
+    /// no other writer changes the file between reading and pinning. Nothing
+    /// is written on drift. Returns the outcome and the pin of this page.
+    pub fn observe_page_locked(
+        path: &Path,
+        identity: &str,
+        page: u32,
+        legacy_key: Option<&str>,
+        tools_list: &Value,
+        now: &str,
+        opts: FingerprintOpts,
+    ) -> Result<(DriftKind, Option<ProgramBaseline>), ArmorError> {
+        let lock = open_lock_file(path)?;
+        fs2::FileExt::lock_exclusive(&lock)?;
+        let mut history = Self::load(path)?;
+        let outcome = history.observe_page(identity, page, legacy_key, tools_list, now, opts)?;
+        if !matches!(outcome, DriftKind::Drift(_)) {
+            history.persist(path)?;
+        }
+        let pin = history.find(&page_key(identity, page)).cloned();
+        Ok((outcome, pin))
+    }
+
+    /// Every pinned page of the catalogue `identity`, the first page and all
+    /// later ones, including pins 0.9.0 keyed by cursor digest.
+    pub fn catalogue<'a>(
+        &'a self,
+        identity: &'a str,
+    ) -> impl Iterator<Item = &'a ProgramBaseline> + 'a {
+        self.programs.iter().filter(move |entry| {
+            entry
+                .program
+                .strip_prefix(identity)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(PAGE_SEPARATOR))
+        })
     }
 
     /// Force-overwrite the baseline for `program` with the supplied
@@ -638,6 +825,8 @@ impl History {
             aggregate_hash: fp.aggregate_hash.clone(),
             hash_backend: opts.backend,
             jcs_canonical: opts.jcs_canonicalize,
+            // A manifest that carries `nextCursor` pins a page with a successor.
+            next_page: Some(names_next_page(tools_list)?),
             tools: fp.tools,
         };
         // Replace in place if present, else append.
@@ -708,6 +897,32 @@ pub fn default_path() -> PathBuf {
             .join("tools-history.toml");
     }
     PathBuf::from("tools-history.toml")
+}
+
+const PAGE_SEPARATOR: &str = "#page:";
+
+/// History key of page `page` (1-based) of the catalogue `identity`. The
+/// first page keeps the bare identity, so pins of single-page catalogues are
+/// untouched. Later pages carry their number.
+#[must_use]
+pub fn page_key(identity: &str, page: u32) -> String {
+    if page <= 1 {
+        identity.to_owned()
+    } else {
+        format!("{identity}{PAGE_SEPARATOR}{page}")
+    }
+}
+
+/// Whether a tools/list response names a further page. A `nextCursor` that
+/// is neither absent, null nor a string cannot be followed and is an error.
+pub fn names_next_page(tools_list: &Value) -> Result<bool, ArmorError> {
+    match tools_list.pointer("/result/nextCursor") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::String(_)) => Ok(true),
+        Some(_) => Err(ArmorError::InvalidPattern(
+            "tools/list nextCursor is not a string".to_string(),
+        )),
+    }
 }
 
 /// Heuristic: does this JSON-RPC envelope look like the *response* to
@@ -929,6 +1144,7 @@ pub fn fingerprint_with_opts(
         aggregate_hash,
         hash_backend: opts.backend,
         jcs_canonical: opts.jcs_canonicalize,
+        next_page: None,
         tools: fingerprints,
     })
 }
@@ -1004,13 +1220,18 @@ fn canonical_tool(tool: &Value, opts: FingerprintOpts) -> Result<Vec<u8>, ArmorE
 /// parameter name) before fingerprinting. Mirrors the Lyrie MCP 1.4
 /// client-side rule:
 ///
-/// 1. Strip the same zero-width / Bidi / tag-unicode characters that
-///    `scanner::unicode::normalize` strips on payload text — same
-///    threat class, same primitive.
+/// 1. Strip zero-width, Bidi and tag-unicode characters.
 /// 2. NFKC normalise the result so `ﬁ` (single ligature codepoint)
 ///    matches `fi` (two-codepoint baseline) and full-width identifier
 ///    characters fold to ASCII.
 /// 3. Trim leading + trailing whitespace.
+///
+/// This is the stored form. It labels the entries of a pin and enters the
+/// aggregate hash, so it stays as it is: a different rule would report
+/// every pinned name with an accent or a Hangul syllable as changed. It
+/// decides no comparison between names. Any byte of a name is covered by
+/// the full-definition hash, and look-alike names are compared through
+/// [`fold_identifier`].
 ///
 /// Public so the integration tests can pin the canonicalisation rule
 /// against the MCP 1.4 reference vectors.
@@ -1028,11 +1249,9 @@ pub fn canonicalize_identifier(raw: &str) -> String {
     normalised.trim().to_string()
 }
 
-/// Subset of [`scanner::unicode`] that is meaningful inside an
-/// identifier (tool name, parameter name). We strip the same
-/// zero-width / Bidi / tag-unicode set — no need to keep the helper in
-/// sync with scanner.rs because identifier canonicalisation is a
-/// narrower problem than scanning free-text payloads.
+/// Characters removed from the stored form of an identifier. The list is
+/// fixed on purpose, see [`canonicalize_identifier`]. Comparisons use the
+/// scanner's normaliser instead, see [`fold_identifier`].
 fn is_invisible_identifier_char(c: char) -> bool {
     matches!(
         c,
@@ -1049,13 +1268,16 @@ fn is_invisible_identifier_char(c: char) -> bool {
 }
 
 /// v0.7 — fold an MCP identifier all the way down to its comparison
-/// skeleton: first [`canonicalize_identifier`] (strip zero-width / Bidi /
-/// tag-unicode + NFKC + trim), then the UTS-39 confusable skeleton
+/// skeleton: first [`crate::scanner::unicode::normalize`], the normaliser
+/// the payload scanner uses (terminal escapes, every default-ignorable and
+/// format character and every combining mark removed after compatibility
+/// decomposition), then trim, then the UTS-39 confusable skeleton
 /// ([`crate::scanner::confusable::skeleton`], which folds Cyrillic /
 /// Greek / Cherokee / Latin-Extended look-alikes to ASCII), then
 /// ASCII-lowercase. Two identifiers that a human (and an LLM) would read
 /// as "the same name" collapse to the same fold even when their raw
-/// bytes differ.
+/// bytes differ. Sharing the normaliser keeps the name comparison from
+/// falling behind the scanner when a new invisible character is covered.
 ///
 /// This is the comparison key used by [`tool_name_collision`] to catch
 /// the internal tool-name collision class (a tool registered under a name that
@@ -1063,9 +1285,8 @@ fn is_invisible_identifier_char(c: char) -> bool {
 /// zero-width suffix, or Cyrillic `ѕend_message`).
 #[must_use]
 pub fn fold_identifier(raw: &str) -> String {
-    let canonical = canonicalize_identifier(raw);
-    let folded = crate::scanner::confusable::skeleton(&canonical);
-    folded.to_ascii_lowercase()
+    let normalised = crate::scanner::unicode::normalize(raw);
+    crate::scanner::confusable::skeleton(normalised.trim()).to_ascii_lowercase()
 }
 
 /// v0.7 — detect a tool-name homoglyph / zero-width collision against a
@@ -1210,6 +1431,7 @@ fn diff(baseline: &ProgramBaseline, current: &ProgramBaseline, now: &str) -> Dri
         removed,
         description_changed,
         params_changed,
+        pagination: Vec::new(),
         baseline_iso: baseline.baseline_iso.clone(),
         current_iso: now.to_string(),
     }
@@ -1722,6 +1944,7 @@ mod tests {
             aggregate_hash: "sha256:abcdef".to_string(),
             hash_backend: HashBackend::Sha256,
             jcs_canonical: true,
+            next_page: None,
             tools: Vec::new(),
         };
         let meta = fingerprint_meta_value(&baseline);
@@ -1742,6 +1965,7 @@ mod tests {
             aggregate_hash: "blake3:00".to_string(),
             hash_backend: HashBackend::Blake3,
             jcs_canonical: false,
+            next_page: None,
             tools: Vec::new(),
         };
         let stamped = inject_fingerprint_meta(&err, &baseline);
@@ -1852,6 +2076,7 @@ mod tests {
             aggregate_hash: "sha256:deadbeefcafe1122334455667788".to_string(),
             hash_backend: HashBackend::Sha256,
             jcs_canonical: true,
+            next_page: None,
             tools: vec![ToolFingerprint {
                 name: "t".to_string(),
                 description_hash: "sha256:00".to_string(),
@@ -1935,6 +2160,385 @@ mod tests {
     }
 
     // ─── v0.7 tool-name homoglyph / zero-width collision (internal tool-name collision) ─
+
+    fn page(tools: &[(&str, &str)], next_cursor: Option<&str>) -> Value {
+        let tools: Vec<Value> = tools
+            .iter()
+            .map(|(name, description)| {
+                json!({"name": name, "description": description,
+                       "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}}})
+            })
+            .collect();
+        let mut result = json!({ "tools": tools });
+        if let Some(cursor) = next_cursor {
+            result["nextCursor"] = json!(cursor);
+        }
+        json!({"jsonrpc": "2.0", "id": 1, "result": result})
+    }
+
+    fn observe(h: &mut History, number: u32, response: &Value) -> DriftKind {
+        h.observe_page(
+            "srv",
+            number,
+            None,
+            response,
+            "2026-12-27T00:00:00Z",
+            FingerprintOpts::default(),
+        )
+        .expect("observe")
+    }
+
+    fn pagination_note(outcome: &DriftKind) -> &str {
+        match outcome {
+            DriftKind::Drift(detail) => detail.pagination.first().expect("pagination note"),
+            other => panic!("expected drift, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn page_keys_keep_the_first_page_and_number_the_rest() {
+        assert_eq!(page_key("srv", 1), "srv");
+        assert_eq!(page_key("srv", 2), "srv#page:2");
+        assert_eq!(page_key("srv#args:ab", 17), "srv#args:ab#page:17");
+    }
+
+    #[test]
+    fn a_catalogue_is_pinned_page_by_page_whatever_the_cursor_says() {
+        let mut h = History::empty();
+        let first = page(&[("alpha", "A")], Some("cursor of session one"));
+        let second = page(&[("beta", "B")], None);
+        assert_eq!(observe(&mut h, 1, &first), DriftKind::Unknown);
+        assert_eq!(observe(&mut h, 2, &second), DriftKind::Unknown);
+        assert_eq!(h.find("srv").expect("first").next_page, Some(true));
+        assert_eq!(h.find("srv#page:2").expect("second").next_page, Some(false));
+
+        // Another session, another cursor, the same pins.
+        let first = page(&[("alpha", "A")], Some("cursor of session two"));
+        assert_eq!(observe(&mut h, 1, &first), DriftKind::Match);
+        assert_eq!(observe(&mut h, 2, &second), DriftKind::Match);
+        assert_eq!(h.len(), 2);
+
+        let changed = page(&[("beta", "B, and something else")], None);
+        match observe(&mut h, 2, &changed) {
+            DriftKind::Drift(detail) => {
+                assert_eq!(detail.description_changed, ["beta"]);
+                assert_eq!(detail.pagination, Vec::<String>::new());
+            }
+            other => panic!("expected drift, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_page_that_gains_or_loses_its_successor_is_drift() {
+        let mut h = History::empty();
+        assert_eq!(
+            observe(&mut h, 1, &page(&[("alpha", "A")], None)),
+            DriftKind::Unknown
+        );
+        let grown = observe(&mut h, 1, &page(&[("alpha", "A")], Some("more")));
+        assert_eq!(pagination_note(&grown), "page 1 now names a further page");
+        // Drift leaves the pin as it was.
+        assert_eq!(h.find("srv").expect("pin").next_page, Some(false));
+
+        let mut h = History::empty();
+        assert_eq!(
+            observe(&mut h, 1, &page(&[("alpha", "A")], Some("more"))),
+            DriftKind::Unknown
+        );
+        let shrunk = observe(&mut h, 1, &page(&[("alpha", "A")], None));
+        assert_eq!(
+            pagination_note(&shrunk),
+            "page 1 no longer names a further page"
+        );
+
+        // Changed tools and a changed successor are reported together.
+        let both = observe(&mut h, 1, &page(&[("alpha", "other")], None));
+        match both {
+            DriftKind::Drift(detail) => {
+                assert_eq!(detail.description_changed, ["alpha"]);
+                assert_eq!(detail.pagination, ["page 1 no longer names a further page"]);
+            }
+            other => panic!("expected drift, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_page_past_the_pinned_end_is_not_a_first_sight() {
+        let mut h = History::empty();
+        assert_eq!(
+            observe(&mut h, 1, &page(&[("alpha", "A")], None)),
+            DriftKind::Unknown
+        );
+        let beyond = observe(&mut h, 2, &page(&[("gamma", "new")], None));
+        assert_eq!(
+            pagination_note(&beyond),
+            "page 2 follows page 1, which is pinned as the last page"
+        );
+        assert!(h.find("srv#page:2").is_none());
+    }
+
+    #[test]
+    fn an_open_first_sight_is_completed_later() {
+        let mut h = History::empty();
+        assert_eq!(
+            observe(&mut h, 1, &page(&[("alpha", "A")], Some("c"))),
+            DriftKind::Unknown
+        );
+        // The second page was never fetched. Its first sight is still open.
+        assert_eq!(
+            observe(&mut h, 2, &page(&[("beta", "B")], None)),
+            DriftKind::Unknown
+        );
+        // A page whose predecessor is not pinned at all is a first sight too.
+        let mut h = History::empty();
+        assert_eq!(
+            observe(&mut h, 2, &page(&[("beta", "B")], None)),
+            DriftKind::Unknown
+        );
+    }
+
+    #[test]
+    fn a_pin_without_the_successor_flag_learns_it_on_the_first_match() {
+        let mut h = History::empty();
+        let first = page(&[("alpha", "A")], Some("c"));
+        // What 0.9.0 wrote: the same pin, no flag.
+        assert_eq!(
+            h.observe("srv", &first, "2026-12-26T00:00:00Z")
+                .expect("pin"),
+            DriftKind::Unknown
+        );
+        assert_eq!(h.find("srv").expect("pin").next_page, None);
+        assert_eq!(observe(&mut h, 1, &first), DriftKind::Match);
+        assert_eq!(h.find("srv").expect("pin").next_page, Some(true));
+        let shrunk = observe(&mut h, 1, &page(&[("alpha", "A")], None));
+        assert_eq!(
+            pagination_note(&shrunk),
+            "page 1 no longer names a further page"
+        );
+    }
+
+    #[test]
+    fn a_cursor_keyed_pin_is_compared_and_then_numbered() {
+        let legacy = "srv#page:0f0f";
+        let second = page(&[("beta", "B")], None);
+        let seeded = || {
+            let mut h = History::empty();
+            h.observe(
+                "srv",
+                &page(&[("alpha", "A")], Some("c")),
+                "2026-12-26T00:00:00Z",
+            )
+            .expect("first");
+            h.observe(legacy, &second, "2026-12-26T00:00:00Z")
+                .expect("legacy");
+            h
+        };
+        let opts = FingerprintOpts::default();
+
+        let mut h = seeded();
+        let outcome = h
+            .observe_page(
+                "srv",
+                2,
+                Some(legacy),
+                &second,
+                "2026-12-27T00:00:00Z",
+                opts,
+            )
+            .expect("observe");
+        assert_eq!(outcome, DriftKind::Match);
+        assert!(h.find(legacy).is_none());
+        let moved = h.find("srv#page:2").expect("numbered pin");
+        assert_eq!(moved.baseline_iso, "2026-12-26T00:00:00Z");
+        assert_eq!(moved.next_page, Some(false));
+        // The moved pin matches under its new key from now on.
+        assert_eq!(observe(&mut h, 2, &second), DriftKind::Match);
+
+        let mut h = seeded();
+        let changed = page(&[("beta", "B, and something else")], None);
+        let outcome = h
+            .observe_page(
+                "srv",
+                2,
+                Some(legacy),
+                &changed,
+                "2026-12-27T00:00:00Z",
+                opts,
+            )
+            .expect("observe");
+        match outcome {
+            DriftKind::Drift(detail) => {
+                assert_eq!(detail.description_changed, ["beta"]);
+                assert_eq!(
+                    detail.pagination,
+                    [format!("compared with the earlier pin {legacy}")]
+                );
+            }
+            other => panic!("expected drift, got {other:?}"),
+        }
+        assert!(h.find(legacy).is_some());
+        assert!(h.find("srv#page:2").is_none());
+
+        // A cursor-keyed pin is not adopted past the pinned end.
+        let mut h = History::empty();
+        observe(&mut h, 1, &page(&[("alpha", "A")], None));
+        h.observe(legacy, &second, "2026-12-26T00:00:00Z")
+            .expect("legacy");
+        let outcome = h
+            .observe_page(
+                "srv",
+                2,
+                Some(legacy),
+                &second,
+                "2026-12-27T00:00:00Z",
+                opts,
+            )
+            .expect("observe");
+        assert!(pagination_note(&outcome).contains("pinned as the last page"));
+        assert!(h.find("srv#page:2").is_none());
+
+        // A numbered pin wins. The cursor-keyed one is left for `drift prune`.
+        let mut h = seeded();
+        assert_eq!(observe(&mut h, 2, &second), DriftKind::Unknown);
+        let outcome = h
+            .observe_page(
+                "srv",
+                2,
+                Some(legacy),
+                &changed,
+                "2026-12-27T00:00:00Z",
+                opts,
+            )
+            .expect("observe");
+        assert!(matches!(outcome, DriftKind::Drift(_)));
+    }
+
+    #[test]
+    fn pages_outside_the_supported_range_are_drift() {
+        let mut h = History::empty();
+        for number in [0, MAX_CATALOGUE_PAGES + 1, u32::MAX] {
+            let outcome = observe(&mut h, number, &page(&[("alpha", "A")], None));
+            assert!(pagination_note(&outcome).contains("outside the supported range"));
+        }
+        assert!(h.is_empty());
+        assert_eq!(
+            observe(&mut h, MAX_CATALOGUE_PAGES, &page(&[("alpha", "A")], None)),
+            DriftKind::Unknown
+        );
+    }
+
+    #[test]
+    fn a_next_cursor_that_is_not_a_string_is_an_error() {
+        let mut h = History::empty();
+        for cursor in [json!(7), json!(true), json!({"page": 2}), json!(["x"])] {
+            let mut response = page(&[("alpha", "A")], None);
+            response["result"]["nextCursor"] = cursor;
+            assert!(h
+                .observe_page(
+                    "srv",
+                    1,
+                    None,
+                    &response,
+                    "2026-12-27T00:00:00Z",
+                    FingerprintOpts::default()
+                )
+                .is_err());
+        }
+        assert!(h.is_empty());
+        let mut response = page(&[("alpha", "A")], None);
+        response["result"]["nextCursor"] = Value::Null;
+        assert!(!names_next_page(&response).expect("null"));
+        assert!(names_next_page(&page(&[], Some(""))).expect("empty"));
+    }
+
+    #[test]
+    fn the_catalogue_of_an_identity_spans_its_pages_only() {
+        let mut h = History::empty();
+        let response = page(&[("alpha", "A")], None);
+        for key in [
+            "srv",
+            "srv#page:2",
+            "srv#page:0f0f",
+            "srv#args:ab",
+            "srv#args:ab#page:2",
+            "srv2",
+        ] {
+            h.observe(key, &response, "2026-12-27T00:00:00Z")
+                .expect("pin");
+        }
+        let keys: Vec<&str> = h.catalogue("srv").map(|p| p.program.as_str()).collect();
+        assert_eq!(keys, ["srv", "srv#page:2", "srv#page:0f0f"]);
+        let keys: Vec<&str> = h
+            .catalogue("srv#args:ab")
+            .map(|p| p.program.as_str())
+            .collect();
+        assert_eq!(keys, ["srv#args:ab", "srv#args:ab#page:2"]);
+    }
+
+    #[test]
+    fn a_trusted_manifest_pins_whether_a_page_follows() {
+        let mut h = History::empty();
+        h.re_baseline(
+            "srv",
+            &page(&[("alpha", "A")], Some("c")),
+            "2026-12-27T00:00:00Z",
+        )
+        .expect("trust");
+        assert_eq!(h.find("srv").expect("pin").next_page, Some(true));
+        h.re_baseline(
+            "srv",
+            &page(&[("alpha", "A")], None),
+            "2026-12-27T00:00:00Z",
+        )
+        .expect("trust");
+        assert_eq!(h.find("srv").expect("pin").next_page, Some(false));
+    }
+
+    #[test]
+    fn the_successor_flag_survives_the_file_and_older_files_still_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("history.toml");
+        let first = page(&[("alpha", "A")], Some("c"));
+        let (outcome, pin) = History::observe_page_locked(
+            &path,
+            "srv",
+            1,
+            None,
+            &first,
+            "2026-12-27T00:00:00Z",
+            FingerprintOpts::default(),
+        )
+        .expect("observe");
+        assert_eq!(outcome, DriftKind::Unknown);
+        assert_eq!(pin.expect("pin").next_page, Some(true));
+        let raw = std::fs::read_to_string(&path).expect("file");
+        assert!(raw.contains("next_page = true"), "{raw}");
+
+        // Drift writes nothing.
+        let (outcome, _) = History::observe_page_locked(
+            &path,
+            "srv",
+            1,
+            None,
+            &page(&[("alpha", "A")], None),
+            "2026-12-28T00:00:00Z",
+            FingerprintOpts::default(),
+        )
+        .expect("observe");
+        assert!(matches!(outcome, DriftKind::Drift(_)));
+        assert_eq!(std::fs::read_to_string(&path).expect("file"), raw);
+
+        // A file without the field loads, and writing it back adds nothing.
+        let older = raw.replace("next_page = true\n", "");
+        assert_ne!(older, raw);
+        std::fs::write(&path, &older).expect("write");
+        let loaded = History::load(&path).expect("load");
+        assert_eq!(loaded.find("srv").expect("pin").next_page, None);
+        loaded.persist(&path).expect("persist");
+        assert!(!std::fs::read_to_string(&path)
+            .expect("file")
+            .contains("next_page"));
+    }
 
     #[test]
     fn fold_identifier_strips_zero_width_and_lowercases() {

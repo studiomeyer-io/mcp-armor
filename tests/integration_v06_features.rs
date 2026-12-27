@@ -66,6 +66,7 @@ fn drift_block_response_uses_implementation_defined_error_code() {
         removed: vec![],
         description_changed: vec![],
         params_changed: vec![],
+        pagination: vec![],
         baseline_iso: "2026-05-28T10:00:00Z".to_string(),
         current_iso: "2026-05-29T10:00:00Z".to_string(),
     };

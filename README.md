@@ -18,6 +18,14 @@ Review `mcp-armor drift list` before upgrading. Keep a backup of the history. Fi
 
 The first page uses the program plus a digest of its ordered arguments. Later pages add a digest of the request cursor. No arguments or cursors are stored verbatim. Each new identity needs a trusted initial listing. Use the exact server identifier from `drift list`, without the page suffix, in `allow_servers`. A bare launcher entry only applies when there are no arguments. Use `drift clear` for retired identifiers after verifying the new pins.
 
+### Unreleased on `main`: numbered catalogue pages
+
+Pages after the first are pinned by their position in the catalogue, as `<identifier>#page:2`, `<identifier>#page:3` and so on. The position follows the cursors the server hands out within one session. A server that rotates its cursors is therefore compared with the same pins. Reported as drift: a page that gains or loses its successor, a page after the pinned last page, a request cursor the server did not issue in the session, and a catalogue of more than 1024 pages.
+
+A later-page pin written by 0.9.0 is compared once more under its old identifier and then moved to the numbered one. Pins that only a rotated cursor addressed cannot be matched again. Remove them with `drift clear` or `drift prune` after the next listing. 0.9.0 did not store whether a page had a successor. The first matching listing records it. A manifest passed to `drift trust` records it too, so keep `nextCursor` in the captured response.
+
+The tool-name look-alike check covers the tools of every pinned page and folds names with the scanner's normaliser.
+
 The default binary uses the committed lockfile and default Cargo features. `mcp-control` resolves `--policy`, `--keystore` and `--drift-history` at startup. Custom Rekor endpoints are available through the operator CLI only.
 
 Version **0.8.2** includes the response blocking, frame limits and field-context changes below. Versions through 0.8.1 do not include these additions.
@@ -164,7 +172,7 @@ Hot-path is **four** stages (since v0.3), all in-process:
 3. **Unicode normalize + re-scan** — strip **ANSI/CSI/OSC/C1 terminal escape sequences** (`\x1b[…`, OSC hyperlinks, the 8-bit C1 introducers — new in v0.7, closes terminal-escape "line-jumping" injection), zero-width (U+200B…U+200F, U+2060…U+2064, U+FEFF), Bidi formatting (U+202A…U+202E, U+2066…U+2069), and tag-unicode (U+E0000…U+E007F), apply NFKC, re-run stages 1 and 2. Gated by `policy.scan_unicode`.
 4. **(v0.3) UTS-39 confusable skeleton + re-scan** — fold Cyrillic / Greek / Cherokee / Latin-Extended look-alikes back to ASCII via a hand-curated ~180-entry table (`src/scanner/confusable.rs`), then re-run stages 1 and 2. Catches `іgnоrе previous instructions` where i / o / e are Cyrillic. Cheap pre-gate via `has_confusables()` keeps the p99 budget intact for pure-ASCII payloads. Gated by `policy.scan_confusable`.
 
-On `tools/call`, mcp-armor also runs a **tool-name collision check** (an internal tool-name collision control): the incoming tool name is folded (NFKD + comparison mark and invisible character removal + UTS-39 confusable skeleton) and compared against the drift baseline's known-tool set. A name that *renders* identically to a trusted tool but carries different bytes (`send_message` + zero-width, Cyrillic `ѕend_message`) is blocked even when its arguments are benign. Active whenever a drift baseline exists (drift detection is on by default); a verbatim match or a genuinely new tool name is never flagged.
+On `tools/call`, mcp-armor also runs a **tool-name collision check** (an internal tool-name collision control): the incoming tool name is folded (NFKD + comparison mark and invisible character removal + UTS-39 confusable skeleton) and compared against the tools of every pinned page of the catalogue. A name that *renders* identically to a trusted tool but carries different bytes (`send_message` + zero-width, Cyrillic `ѕend_message`) is blocked even when its arguments are benign. Active whenever a drift baseline exists (drift detection is on by default); a verbatim match or a genuinely new tool name is never flagged.
 
 The pipeline also gained a **`path_traversal`** pattern in v0.8 (OWASP MCP05, file-system exposure): a tool-call argument carrying a *repeated* directory climb (`../../`, `..\..\`, `%2e%2e%2f`) is flagged, while a single legitimate relative segment (`./data/x`, `../shared/y`) is not.
 
@@ -388,7 +396,8 @@ Together: **armor** guards at runtime, **gauntlet** attacks before deploy, **cov
 ## Authors
 
 Maintained by **Matthias Meyer** (StudioMeyer, Palma de Mallorca), built in
-a human-in-the-loop workflow with Anthropic's Claude models — **Claude Fable
+a human-in-the-loop workflow with Anthropic's Claude models — **Claude Mythos
+5.2** did the security review behind 0.9.0 and its follow-up, **Claude Fable
 5** authored the v0.8 Layer 8 work, **Claude Opus 4.8** the v0.1–v0.7
 foundation. Every line ships behind a multi-round adversarial code review
 and the full CI gate. Full credits + the `Co-Authored-By` trail:
