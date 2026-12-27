@@ -2222,7 +2222,7 @@ mod tests {
         match observe(&mut h, 2, &changed) {
             DriftKind::Drift(detail) => {
                 assert_eq!(detail.description_changed, ["beta"]);
-                assert!(detail.pagination.is_empty());
+                assert_eq!(detail.pagination, Vec::<String>::new());
             }
             other => panic!("expected drift, got {other:?}"),
         }
