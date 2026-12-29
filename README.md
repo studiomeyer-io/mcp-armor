@@ -1,5 +1,7 @@
 <!-- studiomeyer-mcp-stack-banner:start -->
-> **Part of the [StudioMeyer MCP Stack](https://studiomeyer.io)** — Built in Mallorca 🌴 · ⭐ if you use it
+> **[More than memory. A brain for your AI.](https://studiomeyer.io)** · [studiomeyer.io](https://studiomeyer.io)
+>
+> Connects the dots. Learns from mistakes. Catches contradictions.
 <!-- studiomeyer-mcp-stack-banner:end -->
 
 # mcp-armor
@@ -44,7 +46,6 @@ We love building things and sharing them. We do not love social media tactics, g
 
 If it helps you, sharing, testing, and feedback help us. If it could be better, an issue is more useful. If you build something with it, tell us at hello@studiomeyer.io. That genuinely makes our day.
 
-From a small studio in Palma de Mallorca.
 
 ## Install
 
