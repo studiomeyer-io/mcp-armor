@@ -4,7 +4,7 @@ All notable changes to mcp-armor are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.10.0] - 2026-12-31
 
 - Pin later catalogue pages by their position in the cursor chain of the session, not by a digest of the request cursor. A server that rotates its cursors is now compared with the same pins. Report as drift: a page that gains or loses its successor, a page after the pinned last page, a request cursor the server did not issue in the session, and a catalogue of more than 1024 pages.
 - Compare a later-page pin written by 0.9.0 once under its old identifier and move it to `<identifier>#page:<n>` on a match. Pins that only a rotated cursor addressed stay behind; clear or prune them. The first matching listing records whether a page had a successor, which 0.9.0 did not store. `drift trust` records it from the manifest.
